@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +15,8 @@ from depbee_analyzer.extractors import EXTRACTOR_REGISTRY, OPTIONAL_EXTRACTOR_RE
 from depbee_analyzer.extractors.code_context import (
     FEATURE_NAMES,
     CodeContextExtractor,
+    _read_relative,
+    _resolve,
     command_segments,
     count_calls,
 )
@@ -249,6 +253,111 @@ def test_oversized_referenced_file_is_missing(tmp_path) -> None:
     old, new = _pair(tmp_path, {"a.js": "1"}, {"a.js": "x" * 100}, {"postinstall": "node a.js"}, {"postinstall": "node a.js"})
     features = CodeContextExtractor(max_file_bytes=50).extract(old, new)
     assert features["installHookRefFileChanged"] is None
+
+
+# --- 참조 파일 경로: 패키지 루트 밖·이식 불가 경로·링크 구성 요소 -------------
+
+_LIMIT = 1024
+
+
+@pytest.mark.parametrize(
+    "ref",
+    ["../sibling/a.js", "/a.js", "lib\\a.js", "C:a.js", "lib/a.js:alt", "CON", "nul.js", "Aux .txt",
+     "lpt1", "lib./a.js", "lib/a.js.", "lib/a.js ", "lib/a\x01.js", "./.."],
+)
+def test_unportable_or_escaping_reference_is_rejected_by_both_readers(tmp_path, ref) -> None:
+    root = _tree(tmp_path / "pkg", {"lib/a.js": "1", "a.js": "1", "index.js": "1"})
+    _tree(tmp_path / "sibling", {"a.js": "1"})
+    assert _resolve(root, ref, True, _LIMIT) is None
+    assert _read_relative(root, ref, _LIMIT) is None
+
+
+@pytest.mark.parametrize(
+    ("ref", "node_like", "files", "expected"),
+    [
+        ("./lib/a.js", False, {"lib/a.js": "x"}, "lib/a.js"),
+        ("lib//a.js", False, {"lib/a.js": "x"}, "lib/a.js"),
+        ("lib/a", True, {"lib/a.js": "x"}, "lib/a.js"),
+        ("lib/a", True, {"lib/a.cjs": "x"}, "lib/a.cjs"),
+        ("lib/a", True, {"lib/a.mjs": "x"}, "lib/a.mjs"),
+        ("lib/a", True, {"lib/a/index.js": "x"}, "lib/a/index.js"),
+        (".", True, {"index.js": "x"}, "index.js"),
+        ("./", True, {"index.js": "x"}, "index.js"),
+        ("console.js", False, {"console.js": "x"}, "console.js"),
+    ],
+)
+def test_normal_reference_and_node_fallbacks_still_resolve(tmp_path, ref, node_like, files, expected) -> None:
+    new_root = _tree(tmp_path / "new", files)
+    old_root = _tree(tmp_path / "old", files)
+    assert _resolve(new_root, ref, node_like, _LIMIT) == (expected, b"x")
+    assert _read_relative(old_root, expected, _LIMIT) == b"x"
+
+
+@pytest.mark.parametrize("ref", [".", "./"])
+def test_node_dot_runs_package_root_index(tmp_path, extractor, ref) -> None:
+    old, new = _pair(tmp_path, {"index.js": "1"}, {"index.js": "2"}, {}, {"postinstall": f"node {ref}"})
+    assert extractor.extract(old, new)["installHookRefFileChanged"] is True
+    assert _resolve(tmp_path / "new", ref, False, _LIMIT) is None  # 루트 자신은 파일이 아니다
+
+
+def test_unencodable_reference_is_unreadable_on_both_versions(tmp_path, monkeypatch) -> None:
+    real_lstat = Path.lstat
+
+    def ascii_lstat(path):
+        path.name.encode("ascii")
+        return real_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", ascii_lstat)
+    assert _resolve(tmp_path, "café.js", True, _LIMIT) is None
+    assert _read_relative(tmp_path, "café.js", _LIMIT) is None
+
+
+def test_read_relative_keeps_missing_and_unreadable_apart(tmp_path) -> None:
+    root = _tree(tmp_path / "old", {"lib/a.js": "x", "file.js": "x", "dir/keep.txt": "x"})
+    assert _read_relative(root, "lib/b.js", _LIMIT) is False
+    assert _read_relative(root, "nodir/b.js", _LIMIT) is False
+    assert _read_relative(root, "file.js/b.js", _LIMIT) is False  # 중간 구성 요소가 파일
+    assert _read_relative(root, "dir", _LIMIT) is None  # 디렉터리는 읽을 수 없음
+    assert _read_relative(root, ".", _LIMIT) is None
+    assert _read_relative(None, "lib/a.js", _LIMIT) is None
+
+
+def _link_dir(link: Path, target: Path, kind: str) -> None:
+    if kind == "junction":
+        if sys.platform != "win32":
+            pytest.skip("정션은 Windows 전용")
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+        return
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("이 환경에서는 symlink를 만들 수 없다")
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_intermediate_link_component_is_not_followed(tmp_path, kind) -> None:
+    # 링크 대상도 tmp_path 안의 합성 디렉터리다.
+    elsewhere = _tree(tmp_path / "elsewhere", {"a.js": "x", "b/index.js": "x"})
+    root = _tree(tmp_path / "pkg", {"keep.txt": "x"})
+    _link_dir(root / "lib", elsewhere, kind)
+    assert (root / "lib" / "a.js").is_file()  # 링크를 따라가면 읽을 수 있는 상태
+    assert _resolve(root, "lib/a.js", False, _LIMIT) is None
+    assert _resolve(root, "lib/a", True, _LIMIT) is None
+    assert _resolve(root, "lib/b", True, _LIMIT) is None
+    assert _resolve(root, "lib", True, _LIMIT) is None
+    assert _read_relative(root, "lib/a.js", _LIMIT) is None  # 없음(False)이 아니라 확인 불가
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_linked_old_directory_makes_ref_change_missing(tmp_path, extractor, kind) -> None:
+    hooks = {"postinstall": "node lib/setup.js"}
+    elsewhere = _tree(tmp_path / "elsewhere", {"setup.js": "x"})
+    old = _snapshot("1.0.0", _tree(tmp_path / "old", {}), hooks)
+    _link_dir(old.source_dir / "lib", elsewhere, kind)
+    new = _snapshot("1.0.1", _tree(tmp_path / "new", {"lib/setup.js": "x"}), hooks)
+    assert extractor.extract(old, new)["installHookRefFileChanged"] is None
 
 
 # --- C 유형: 변경 JS의 호출 --------------------------------------------------
