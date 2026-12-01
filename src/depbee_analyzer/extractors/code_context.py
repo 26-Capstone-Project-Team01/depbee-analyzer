@@ -7,7 +7,7 @@ npm install도 하지 않는다. 파일은 snapshot.source_dir 아래에서 읽�
 - A 유형: install 훅 명령을 셸 토큰으로 나누지 못하거나(따옴표 불일치 등) scripts 형식이
   잘못되면 None. 훅이 없으면 0/False.
 - installHookRefFileChanged: 패키지 **내부** 실행 대상 파일만 본다. 내부 경로인데 파일을 찾지 못하거나
-  (없는 파일, symlink, 크기 상한 초과) source가 없으면, 바뀐 내부 파일이 하나도 확인되지 않은 경우에 한해 None.
+  (없는 파일, symlink·정션을 거치는 경로, 이식할 수 없는 경로, 크기 상한 초과) source가 없으면, 바뀐 내부 파일이 하나도 확인되지 않은 경우에 한해 None.
   외부 실행 대상(패키지 밖 경로, 설치 중 내려받은 파일, 다운로드 파이프)은 이 값에 영향을 주지 않는다.
 - installHookNewExternalExecCount: new 훅에만 있는 외부 실행 대상 수. 파일 내용을 읽지 않으므로 source가
   없어도 계산된다. 외부 실행 자체를 악성 판정으로 쓰지 않는다(정상 설치기도 내려받아 실행한다).
@@ -24,6 +24,7 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
+import stat
 from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -271,26 +272,72 @@ def _referenced_paths(segment: list[str]) -> list[tuple[str, bool]]:
     return refs
 
 
+#: Windows가 확장자와 무관하게 장치로 여는 이름.
+_WINDOWS_DEVICES = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"{prefix}{n}" for prefix in ("com", "lpt") for n in (*"0123456789", "¹", "²", "³")}
+)
+#: 구분자·드라이브·스트림(:)·와일드카드·제어 문자: OS마다 뜻이 달라 패키지 상대 경로로 쓰지 않는다.
+_UNPORTABLE = re.compile(r'[\x00-\x1f\\:*?"<>|]')
+
+
+def _package_parts(ref: str) -> tuple[str, ...] | None:
+    """패키지 루트 기준 상대 경로를 이식 가능한 구성 요소로 나눈다. 절대·상위·모호한 경로면 None, 루트 자신(.)은 ()."""
+    if ref.startswith("/"):
+        return None
+    parts = tuple(part for part in ref.split("/") if part not in ("", "."))
+    for part in parts:
+        if (
+            part == ".."
+            or _UNPORTABLE.search(part)
+            or part[-1] in ". "  # Windows는 끝의 점·공백을 지워 다른 파일을 연다
+            or part.split(".")[0].rstrip(" ").lower() in _WINDOWS_DEVICES
+        ):
+            return None
+    return parts
+
+
+def _package_file(root: Path, parts: tuple[str, ...]) -> Path | bool | None:
+    """루트 아래 일반 파일 경로. 없으면 False, 링크·재분석 지점을 거치거나 일반 파일이 아니면 None."""
+    path = root
+    for part in parts:
+        path = path / part
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return None
+        # 정션 같은 Windows 재분석 지점은 S_ISLNK로 잡히지 않는다.
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        inside = path.resolve(strict=True).is_relative_to(root.resolve(strict=True))
+    except OSError:
+        return None
+    return path if inside else None
+
+
 def _resolve(root: Path | None, ref: str, node_like: bool, max_bytes: int) -> tuple[str, bytes] | None:
     """패키지 루트 안의 일반 파일로 해석되면 (상대 경로, 내용). 아니면 None."""
-    if root is None:
+    parts = _package_parts(ref)
+    if root is None or parts is None:
         return None
-    path = PurePosixPath(ref)
-    if path.is_absolute() or ".." in path.parts:
-        return None
-    candidates = [path]
-    if node_like and path.suffix == "":
-        candidates += [PurePosixPath(f"{path}.js"), PurePosixPath(f"{path}.cjs"),
-                       PurePosixPath(f"{path}.mjs"), path / "index.js"]
+    candidates = [parts] if parts else []
+    if node_like and (not parts or PurePosixPath(parts[-1]).suffix == ""):
+        if parts:
+            candidates += [(*parts[:-1], parts[-1] + ext) for ext in (".js", ".cjs", ".mjs")]
+        candidates.append((*parts, "index.js"))  # `node .`은 루트의 index.js
     for candidate in candidates:
-        relative = PurePosixPath(*[p for p in candidate.parts if p != "."]) if candidate.parts else candidate
-        full = root.joinpath(*relative.parts)
-        if full.is_symlink() or not full.is_file():
+        full = _package_file(root, candidate)
+        if not isinstance(full, Path):
             continue
         try:
             if full.stat().st_size > max_bytes:
                 return None
-            return relative.as_posix(), full.read_bytes()
+            return "/".join(candidate), full.read_bytes()
         except OSError:
             return None
     return None
@@ -298,13 +345,12 @@ def _resolve(root: Path | None, ref: str, node_like: bool, max_bytes: int) -> tu
 
 def _read_relative(root: Path | None, relative: str, max_bytes: int) -> bytes | None | bool:
     """old 쪽 같은 경로의 내용. 없으면 False, 읽을 수 없으면 None."""
-    if root is None:
+    parts = _package_parts(relative)
+    if root is None or not parts:
         return None
-    full = root.joinpath(*PurePosixPath(relative).parts)
-    if not full.exists() and not full.is_symlink():
-        return False
-    if full.is_symlink() or not full.is_file():
-        return None
+    full = _package_file(root, parts)
+    if not isinstance(full, Path):
+        return full
     try:
         if full.stat().st_size > max_bytes:
             return None
