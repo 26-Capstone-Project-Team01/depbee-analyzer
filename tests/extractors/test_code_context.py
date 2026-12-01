@@ -300,6 +300,18 @@ def test_node_dot_runs_package_root_index(tmp_path, extractor, ref) -> None:
     assert _resolve(tmp_path / "new", ref, False, _LIMIT) is None  # 루트 자신은 파일이 아니다
 
 
+def test_unencodable_reference_is_unreadable_on_both_versions(tmp_path, monkeypatch) -> None:
+    real_lstat = Path.lstat
+
+    def ascii_lstat(path):
+        path.name.encode("ascii")
+        return real_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", ascii_lstat)
+    assert _resolve(tmp_path, "café.js", True, _LIMIT) is None
+    assert _read_relative(tmp_path, "café.js", _LIMIT) is None
+
+
 def test_read_relative_keeps_missing_and_unreadable_apart(tmp_path) -> None:
     root = _tree(tmp_path / "old", {"lib/a.js": "x", "file.js": "x", "dir/keep.txt": "x"})
     assert _read_relative(root, "lib/b.js", _LIMIT) is False
