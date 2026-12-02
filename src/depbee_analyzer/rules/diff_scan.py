@@ -18,13 +18,13 @@ from dataclasses import asdict, dataclass
 from typing import Mapping
 from urllib.parse import urlsplit
 
-RULESET_VERSION = '2026-12-02.1'
+RULESET_VERSION = '2026-12-02.2'
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 80 * 1024 * 1024
 CODE_EXT = {'.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'}
 RULES = (
     ('R_download_exec', 'review', '설치 명령이 명시적으로 받은 파일을 그대로 실행'),
-    ('R_secret_send', 'high_evidence', '설치 경로가 자격정보를 읽어 외부로 전송'),
+    ('R_secret_send', 'review', '설치 경로가 자격정보를 읽어 외부로 전송'),
     ('R_ci_secret_send', 'high_evidence', '변경 CI 작업이 비밀정보를 수집해 외부로 전송'),
     ('R_install_root_wipe', 'high_evidence', '설치 훅에 루트 삭제 명령 추가'),
     ('R_remote_admin_auth_override', 'review', '원격 명령 봇의 사용자 인증 설정을 고정 계정으로 교체'),
@@ -173,8 +173,8 @@ SECRET_ENV = re.compile(
     r'(?:TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL|AUTH)[\w]*\b|'
     r'\b(?:TOKEN|SECRET|PASSWORD|API_KEY|AUTH_TOKEN)\b', re.I,
 )
-CURL_DATA = re.compile(r'(?:^|\s)(?:-d|--data(?:-binary|-raw|-urlencode)?)\s+'
-                       r'(?:(?P<q>[\'\"])(?P<quoted>.*?)\1|(?P<bare>[^\s;|&]+))', re.I | re.S)
+CURL_DATA = re.compile(r'(?:^|\s)(?P<option>-d|--data(?:-binary|-raw|-urlencode)?)\s+'
+                       r'(?:(?P<q>[\'\"])(?P<quoted>.*?)(?P=q)|(?P<bare>[^\s;|&]+))', re.I | re.S)
 JS_CALL = re.compile(r'\b(fetch|axios\.post|https?\.request)\s*\(')
 VAR_ASSIGN = re.compile(r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(.{1,2000}?)(?:;|\n)', re.S)
 
@@ -243,9 +243,15 @@ def _credential_source(fragment: str) -> bool:
 
 
 def _shell_credential_source(fragment: str) -> bool:
-    if re.search(r'\bgh\s+auth\s+token\b', fragment, re.I):
-        return True
-    return bool(re.search(r'\bcat\s+', fragment, re.I) and CREDENTIAL_FILE.search(fragment))
+    # A shell command name inside ordinary data does not read a credential. Only
+    # an actual command substitution can feed its output into curl's request body.
+    for match in re.finditer(r'(?<!\\)\$\(([^()]{1,300})\)|(?<!\\)`([^`]{1,300})`', fragment):
+        command = match.group(1) or match.group(2)
+        if re.search(r'\bgh\s+auth\s+token\b', command, re.I):
+            return True
+        if re.search(r'\bcat\s+', command, re.I) and CREDENTIAL_FILE.search(command):
+            return True
+    return False
 
 
 def _curl_uses_post(tokens: list[str]) -> bool:
@@ -273,9 +279,13 @@ def _direct_secret_post(pkg: dict) -> bool:
                 continue
             for data in CURL_DATA.finditer(command):
                 argument = data.group('quoted') or data.group('bare') or ''
-                if (_shell_credential_source(argument) or
-                    (argument.startswith('@') and CREDENTIAL_FILE.search(argument[1:])) or
-                    (re.search(r'\$\{?([A-Za-z_][\w]*)\}?', argument) and
+                # Single quotes and an escaped dollar sign transmit literal text.
+                # --data-raw also sends a literal @path rather than reading a file.
+                expands = data.group('q') != "'" and '\\$' not in argument
+                if ((expands and _shell_credential_source(argument)) or
+                    (data.group('option').lower() != '--data-raw' and
+                     argument.startswith('@') and CREDENTIAL_FILE.search(argument[1:])) or
+                    (expands and re.search(r'\$\{?([A-Za-z_][\w]*)\}?', argument) and
                      any(SECRET_ENV.search(name) for name in
                          re.findall(r'\$\{?([A-Za-z_][\w]*)\}?', argument)))):
                     return True
@@ -322,8 +332,14 @@ def _top_args(body: str) -> list[str]:
 
 
 def _secret_vars(source: str) -> set[str]:
-    return {name for name, expression in _assignments(source)
-            if _credential_source(expression)}
+    assignments = list(_assignments(source))
+    # A name declared more than once may refer to a different lexical binding at
+    # the send site. Without a JS scope analysis, do not infer that it is secret.
+    counts: dict[str, int] = {}
+    for name, _ in assignments:
+        counts[name] = counts.get(name, 0) + 1
+    return {name for name, expression in assignments
+            if counts[name] == 1 and _credential_source(expression)}
 
 
 def _contains_secret(value: str, source: str, secret_vars: set[str]) -> bool:
@@ -367,7 +383,8 @@ def _external_request_options(options: str, kind: str) -> bool:
 def _js_external_post(source: str) -> bool:
     secret_vars = _secret_vars(source)
     code = _mask_js(source)
-    for match in JS_CALL.finditer(_mask_js(source, strings=True)):
+    callable_code = _mask_js(source, strings=True)
+    for match in JS_CALL.finditer(callable_code):
         call = _js_call_body(code, match.end() - 1)
         if not call:
             continue
@@ -400,7 +417,7 @@ def _js_external_post(source: str) -> bool:
             if not declaration:
                 continue
             request = re.escape(declaration.group(1))
-            for send in re.finditer(rf'\b{request}\.(?:write|end)\s*\(', source[end:end + 4000]):
+            for send in re.finditer(rf'\b{request}\.(?:write|end)\s*\(', callable_code[end:end + 4000]):
                 start = end + send.end() - 1
                 sent = _js_call_body(source, start)
                 if sent and _contains_secret(sent[0], source, secret_vars):
