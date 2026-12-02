@@ -248,6 +248,18 @@ def _shell_credential_source(fragment: str) -> bool:
     return bool(re.search(r'\bcat\s+', fragment, re.I) and CREDENTIAL_FILE.search(fragment))
 
 
+def _curl_uses_post(tokens: list[str]) -> bool:
+    """curl -d defaults to POST unless an explicit method overrides it."""
+    for index, token in enumerate(tokens):
+        if token in ('-X', '--request') and index + 1 < len(tokens):
+            return tokens[index + 1].upper() == 'POST'
+        if token.startswith('--request='):
+            return token.split('=', 1)[1].upper() == 'POST'
+        if token.startswith('-X') and len(token) > 2:
+            return token[2:].upper() == 'POST'
+    return True
+
+
 def _url_in(fragment: str) -> bool:
     return any(_external_url(match.group().rstrip('.,);]}')) for match in REMOTE_URL.finditer(fragment))
 
@@ -256,7 +268,8 @@ def _direct_secret_post(pkg: dict) -> bool:
     for script in _install_scripts(pkg).values():
         for command in re.split(r'&&|\|\||[;\n]', script):
             tokens = _tokens(command)
-            if not tokens or pathlib.PurePosixPath(tokens[0]).name != 'curl' or not _url_in(command):
+            if (not tokens or pathlib.PurePosixPath(tokens[0]).name != 'curl'
+                or not _url_in(command) or not _curl_uses_post(tokens)):
                 continue
             for data in CURL_DATA.finditer(command):
                 argument = data.group('quoted') or data.group('bare') or ''

