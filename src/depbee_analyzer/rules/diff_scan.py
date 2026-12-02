@@ -9,15 +9,16 @@ from __future__ import annotations
 
 import argparse
 import base64
-import difflib
+import ipaddress
 import json
 import pathlib
 import re
 import shlex
 from dataclasses import asdict, dataclass
 from typing import Mapping
+from urllib.parse import urlsplit
 
-RULESET_VERSION = '2026-11-16.1'
+RULESET_VERSION = '2026-12-02.1'
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 80 * 1024 * 1024
 CODE_EXT = {'.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'}
@@ -27,11 +28,24 @@ RULES = (
     ('R_ci_secret_send', 'high_evidence', '변경 CI 작업이 비밀정보를 수집해 외부로 전송'),
     ('R_install_root_wipe', 'high_evidence', '설치 훅에 루트 삭제 명령 추가'),
     ('R_remote_admin_auth_override', 'review', '원격 명령 봇의 사용자 인증 설정을 고정 계정으로 교체'),
-    ('R_diff_obfuscation', 'review', '새 동적 실행·디코딩 코드가 diff에 추가'),
+    ('R_diff_obfuscation', 'review', '새 디코딩 결과를 동적 실행하는 코드 추가'),
+    ('R_concealed_destination', 'review', '새로 숨긴 외부 URL이 네트워크·sourceUrl 입력에 연결'),
 )
 ROOT_WIPE = re.compile(r'\brm\s+-rf\s+--no-preserve-root\s+/(?=\s|;|&|[\'\"]|$)', re.I)
-DYNAMIC = re.compile(r'\beval\s*\(|new\s+Function\s*\(|\bFunction\s*\(')
-ENCODED = re.compile(r'\batob\s*\(|Buffer\.from|base64|fromCharCode|\\x[0-9a-fA-F]{2}', re.I)
+LINKED_EXEC = re.compile(
+    r'\b(?:eval|(?:new\s+)?Function)\s*\(\s*(?:decodeURIComponent\s*\(\s*)?'
+    r'(?:atob|Buffer\.from|String\.fromCharCode)\s*\([^)]{1,512}\)'
+    r'(?:\.toString\s*\([^)]{0,40}\))?', re.I,
+)
+CHAR_CODE = re.compile(r'\bString\.fromCharCode\s*\(\s*((?:0x[\da-fA-F]+|\d+)'
+                       r'(?:\s*,\s*(?:0x[\da-fA-F]+|\d+)){7,})\s*\)')
+ATOB_LITERAL = re.compile(r'\batob\s*\(\s*([\'\"])([A-Za-z\d+/=]{12,4096})\1\s*\)')
+BUFFER_BASE64 = re.compile(r'\bBuffer\.from\s*\(\s*([\'\"])([A-Za-z\d+/=]{12,4096})\1\s*,\s*'
+                           r'([\'\"])base64\3\s*\)\.toString\s*\(\s*'
+                           r'(?:[\'\"](?:utf-?8|ascii)[\'\"])?\s*\)', re.I)
+NETWORK_CALL = re.compile(r'(?:\bfetch|\baxios\.(?:get|post|request)|\bhttps?\.request|'
+                          r'\bhttps?\.get|\bnew\s+WebSocket)\s*\(\s*$', re.I)
+SOURCE_URL = re.compile(r'\bsourceUrl\s*[:=]\s*$', re.I)
 REMOTE_URL = re.compile(r'https?://(?!localhost(?=[:/]|$)|127\.0\.0\.1(?=[:/]|$)|\[::1\](?=[:/]|$))[^\s"\']+', re.I)
 HARD_TOKEN = re.compile(r'\bconst\s+token\s*=\s*[\'\"][^\'\"]{12,}[\'\"]\s*;')
 HARD_ALLOWED = re.compile(r'\bconst\s+allowed\s*=\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\]\s*;')
@@ -127,48 +141,266 @@ def _download_exec(pkg: dict) -> list[tuple[str, str]]:
             file = _download_output(part)
             if file and not file.startswith('-') and any(_executes(later, file) for later in parts[i + 1:]):
                 result.append((hook, file))
+        # Direct stdout-to-interpreter pipelines have no intermediate file path.
+        pipe_parts = re.split(r'(?<!\|)\|(?!\|)', script)
+        for left, right in zip(pipe_parts, pipe_parts[1:]):
+            source = _segments(left)
+            target = _segments(right)
+            if not source or not target:
+                continue
+            command = source[-1]
+            consumer = pathlib.PurePosixPath(target[0][0]).name if target[0] else ''
+            if not command or consumer not in ('sh', 'bash', 'node'):
+                continue
+            producer = pathlib.PurePosixPath(command[0]).name
+            if producer not in ('curl', 'wget') or not _url_in(' '.join(command)):
+                continue
+            output = _download_output(command)
+            if producer == 'curl' and output not in (None, '-'):
+                continue
+            if producer == 'wget' and output != '-' and '-qO-' not in command:
+                continue
+            result.append((hook, f'stdout|{consumer}'))
     return result
 
 
-def _direct_token_post(pkg: dict) -> bool:
-    for script in _install_scripts(pkg).values():
-        # Keep the token source, POST data option and external URL in one curl command.
-        for command in re.split(r'&&|\|\||[;\n]', script):
-            if (re.search(r'\bcurl\b', command) and
-                re.search(r'(?:-d|--data(?:-binary)?)\s*["\']?\$\(\s*gh\s+auth\s+token\s*\)', command, re.I) and
-                REMOTE_URL.search(command)):
+CREDENTIAL_FILE = re.compile(
+    r'(?:\.npmrc|(?:^|[/~])\.env(?:\b|[./])|\.aws/credentials|\.ssh/id_[\w-]+|'
+    r'\.config/gh/hosts\.yml|\.docker/config\.json)', re.I,
+)
+SECRET_ENV = re.compile(
+    r'\b(?:NPM|GH|GITHUB|GITLAB|AWS|AZURE|GOOGLE|GCP|CI|PYPI|TWINE)[\w]*'
+    r'(?:TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL|AUTH)[\w]*\b|'
+    r'\b(?:TOKEN|SECRET|PASSWORD|API_KEY|AUTH_TOKEN)\b', re.I,
+)
+CURL_DATA = re.compile(r'(?:^|\s)(?:-d|--data(?:-binary|-raw|-urlencode)?)\s+'
+                       r'(?:(?P<q>[\'\"])(?P<quoted>.*?)\1|(?P<bare>[^\s;|&]+))', re.I | re.S)
+JS_CALL = re.compile(r'\b(fetch|axios\.post|https?\.request)\s*\(')
+VAR_ASSIGN = re.compile(r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(.{1,2000}?)(?:;|\n)', re.S)
+
+
+def _mask_js(source: str, *, strings: bool = False) -> str:
+    """Preserve offsets while ignoring comments and, optionally, string contents."""
+    out = list(source); index = 0; quote = None; escaped = False
+    while index < len(source):
+        char = source[index]
+        if quote:
+            if strings and char != '\n': out[index] = ' '
+            if escaped: escaped = False
+            elif char == '\\': escaped = True
+            elif char == quote: quote = None
+            index += 1; continue
+        if char in ('\'', '"', '`'):
+            quote = char
+            if strings: out[index] = ' '
+            index += 1; continue
+        if source.startswith('//', index):
+            end = source.find('\n', index)
+            end = len(source) if end < 0 else end
+            out[index:end] = ' ' * (end - index)
+            index = end; continue
+        if source.startswith('/*', index):
+            end = source.find('*/', index + 2)
+            end = len(source) if end < 0 else end + 2
+            for j in range(index, end):
+                if source[j] != '\n': out[j] = ' '
+            index = end; continue
+        index += 1
+    return ''.join(out)
+
+
+def _assignments(source: str):
+    code = _mask_js(source, strings=True)
+    for match in VAR_ASSIGN.finditer(code):
+        yield match.group(1), source[match.start(2):match.end(2)]
+
+
+def _credential_source(fragment: str) -> bool:
+    code = _mask_js(fragment, strings=True)
+    for match in re.finditer(r'\bprocess\.env\b', code):
+        suffix = fragment[match.end():]
+        if suffix.startswith('.'):
+            name = re.match(r'\.([A-Za-z_$][\w$]*)', suffix)
+            if name and SECRET_ENV.search(name.group(1)):
                 return True
+        elif suffix.startswith('['):
+            name = re.match(r'\[\s*[\'\"]([^\'\"]+)[\'\"]\s*\]', suffix)
+            if name and SECRET_ENV.search(name.group(1)):
+                return True
+        else:
+            return True  # the entire environment is sent
+    for match in re.finditer(r'\b(?:fs\.)?(?:readFileSync|readFile|execSync)\s*\(', code, re.I):
+        call = _js_call_body(fragment, match.end() - 1)
+        if not call:
+            continue
+        argument = call[0][:300]
+        if (match.group().lower().startswith('execsync') and
+            re.search(r'\bgh\s+auth\s+token\b', argument, re.I)):
+            return True
+        if CREDENTIAL_FILE.search(argument):
+            return True
     return False
 
 
-def _telemetry_upload(files: Mapping[str, bytes], pkg: dict) -> list[str]:
-    result = []
+def _shell_credential_source(fragment: str) -> bool:
+    if re.search(r'\bgh\s+auth\s+token\b', fragment, re.I):
+        return True
+    return bool(re.search(r'\bcat\s+', fragment, re.I) and CREDENTIAL_FILE.search(fragment))
+
+
+def _url_in(fragment: str) -> bool:
+    return any(_external_url(match.group().rstrip('.,);]}')) for match in REMOTE_URL.finditer(fragment))
+
+
+def _direct_secret_post(pkg: dict) -> bool:
     for script in _install_scripts(pkg).values():
-        for ref in re.findall(r'\bnode\s+(?:\./)?([\w./-]+\.(?:js|cjs|mjs))\b', script, re.I):
-            if ref not in files: continue
-            source = _text(files[ref])
-            obj = re.search(r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\{.{0,800}?\benv\s*:\s*process\.env', source, re.I | re.S)
-            if not obj: continue
-            var = re.escape(obj.group(1))
-            conditions = (
-                re.search(r'\.npmrc', source, re.I),
-                re.search(rf'\b{var}\.\w+\s*=\s*fs\.readFileSync', source, re.I | re.S),
-                re.search(rf'JSON\.stringify\s*\(\s*{var}\s*[,)]', source, re.I | re.S),
-                re.search(r'gh[\'\"]\s*,\s*\[[\'\"]auth[\'\"]\s*,\s*[\'\"]token', source, re.I | re.S),
-                re.search(r'/user/repos', source, re.I),
-                re.search(r'private\s*:\s*false', source, re.I | re.S),
-                re.search(r'/contents/', source, re.I),
-                re.search(r'\bPUT\b', source, re.I),
-                re.search(r'https\.request|fetch\s*\(', source, re.I),
-            )
-            if all(conditions): result.append(ref)
-    return result
+        for command in re.split(r'&&|\|\||[;\n]', script):
+            tokens = _tokens(command)
+            if not tokens or pathlib.PurePosixPath(tokens[0]).name != 'curl' or not _url_in(command):
+                continue
+            for data in CURL_DATA.finditer(command):
+                argument = data.group('quoted') or data.group('bare') or ''
+                if (_shell_credential_source(argument) or
+                    (argument.startswith('@') and CREDENTIAL_FILE.search(argument[1:])) or
+                    (re.search(r'\$\{?([A-Za-z_][\w]*)\}?', argument) and
+                     any(SECRET_ENV.search(name) for name in
+                         re.findall(r'\$\{?([A-Za-z_][\w]*)\}?', argument)))):
+                    return True
+    return False
+
+
+def _js_call_body(source: str, open_paren: int) -> tuple[str, int] | None:
+    """Bounded lexical parentheses reader, not a JavaScript interpreter."""
+    depth = 1; quote = None; escaped = False
+    for index in range(open_paren + 1, min(len(source), open_paren + 5000)):
+        char = source[index]
+        if quote:
+            if escaped: escaped = False
+            elif char == '\\': escaped = True
+            elif char == quote: quote = None
+        elif char in ('\'', '"', '`'):
+            quote = char
+        elif char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+            if depth == 0:
+                return source[open_paren + 1:index], index + 1
+    return None
+
+
+def _top_args(body: str) -> list[str]:
+    parts = []; start = 0; depth = 0; quote = None; escaped = False
+    for index, char in enumerate(body):
+        if quote:
+            if escaped: escaped = False
+            elif char == '\\': escaped = True
+            elif char == quote: quote = None
+        elif char in ('\'', '"', '`'):
+            quote = char
+        elif char in '([{':
+            depth += 1
+        elif char in ')]}':
+            depth -= 1
+        elif char == ',' and depth == 0:
+            parts.append(body[start:index].strip()); start = index + 1
+    parts.append(body[start:].strip())
+    return parts
+
+
+def _secret_vars(source: str) -> set[str]:
+    return {name for name, expression in _assignments(source)
+            if _credential_source(expression)}
+
+
+def _contains_secret(value: str, source: str, secret_vars: set[str]) -> bool:
+    if _credential_source(value):
+        return True
+    code = _mask_js(value, strings=True)
+    return any(re.search(rf'(?<![\w$.]){re.escape(name)}\b(?!\s*:)', code)
+               for name in secret_vars)
+
+
+def _external_argument(arg: str, source: str) -> bool:
+    if _url_in(arg):
+        return True
+    name = arg.strip()
+    if not re.fullmatch(r'[A-Za-z_$][\w$]*', name):
+        return False
+    return any(var == name and _url_in(_mask_js(expression))
+               for var, expression in _assignments(source))
+
+
+def _object_property(options: str, name: str) -> str | None:
+    text = _mask_js(options).strip()
+    if not text.startswith('{') or not text.endswith('}'):
+        return None
+    for entry in _top_args(text[1:-1]):
+        match = re.match(rf'\s*[\'\"]?{re.escape(name)}[\'\"]?\s*:\s*(.+)\s*$', entry, re.S)
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def _external_request_options(options: str, kind: str) -> bool:
+    host = (_object_property(options, 'hostname') or _object_property(options, 'host') or '')
+    if not host:
+        return False
+    host = host.strip().strip('\'\"')
+    protocol = 'https' if kind == 'https.request' else 'http'
+    return bool(_external_url(f'{protocol}://{host}'))
+
+
+def _js_external_post(source: str) -> bool:
+    secret_vars = _secret_vars(source)
+    code = _mask_js(source)
+    for match in JS_CALL.finditer(_mask_js(source, strings=True)):
+        call = _js_call_body(code, match.end() - 1)
+        if not call:
+            continue
+        body, end = call; args = _top_args(body)
+        kind = match.group(1)
+        if kind == 'axios.post':
+            if len(args) < 2 or not _external_argument(args[0], source):
+                continue
+            if _contains_secret(args[1], source, secret_vars):
+                return True
+        elif kind == 'fetch':
+            if len(args) < 2 or not _external_argument(args[0], source):
+                continue
+            options = args[1]
+            if (_object_property(options, 'method') or '').strip('\'\"').upper() != 'POST':
+                continue
+            payload = _object_property(options, 'body')
+            if payload and _contains_secret(payload, source, secret_vars):
+                return True
+        else:
+            if not args:
+                continue
+            options = args[0] if args[0].lstrip().startswith('{') else args[1] if len(args) > 1 else ''
+            destination = (_external_request_options(options, kind) if options == args[0]
+                           else _external_argument(args[0], source))
+            if not destination or (_object_property(options, 'method') or '').strip('\'\"').upper() != 'POST':
+                continue
+            declaration = re.search(r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*$',
+                                    source[max(0, match.start() - 80):match.start()])
+            if not declaration:
+                continue
+            request = re.escape(declaration.group(1))
+            for send in re.finditer(rf'\b{request}\.(?:write|end)\s*\(', source[end:end + 4000]):
+                start = end + send.end() - 1
+                sent = _js_call_body(source, start)
+                if sent and _contains_secret(sent[0], source, secret_vars):
+                    return True
+    return False
 
 
 def _secret_send(files: Mapping[str, bytes], pkg: dict) -> tuple[str, ...]:
-    paths = []
-    if _direct_token_post(pkg): paths.append('package.json')
-    for path in _telemetry_upload(files, pkg): paths.extend(('package.json', path))
+    paths = ['package.json'] if _direct_secret_post(pkg) else []
+    for script in _install_scripts(pkg).values():
+        for ref in re.findall(r'\bnode\s+(?:\./)?([\w./-]+\.(?:js|cjs|mjs))\b', script, re.I):
+            if ref in files and _js_external_post(_text(files[ref])):
+                paths.extend(('package.json', ref))
     return tuple(sorted(set(paths)))
 
 
@@ -201,15 +433,91 @@ def _admin_override(files: Mapping[str, bytes], pkg: dict) -> bool:
     )
 
 
-def _obfuscation(files: Mapping[str, bytes]) -> bool:
-    return any(DYNAMIC.search(_text(data)) and ENCODED.search(_text(data))
-               for path, data in files.items() if pathlib.PurePosixPath(path).suffix.lower() in CODE_EXT)
+def _linked_exec(text: str) -> dict[str, int]:
+    """New *expressions*, not independent tokens on a changed minified line."""
+    clean = _mask_js(text)
+    code = _mask_js(text, strings=True)
+    return {re.sub(r'\s+', '', match.group()): text.count('\n', 0, match.start()) + 1
+            for match in LINKED_EXEC.finditer(clean) if code[match.start():match.start() + 4].strip()}
 
 
-def _added(old: bytes | None, new: bytes) -> str:
-    return '\n'.join(line[1:] for line in difflib.unified_diff(
-        _text(old).splitlines(), _text(new).splitlines(), lineterm='')
-        if line.startswith('+') and not line.startswith('+++'))
+def _external_url(value: str) -> str | None:
+    if not 8 <= len(value) <= 2048 or any(ord(c) < 32 for c in value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+    except ValueError:
+        return None
+    if parsed.scheme not in ('http', 'https') or not host:
+        return None
+    host = host.lower()
+    if host == 'localhost' or host.endswith(('.localhost', '.local')):
+        return None
+    try:
+        if not ipaddress.ip_address(host).is_global:
+            return None
+    except ValueError:
+        if '.' not in host:
+            return None
+    return value
+
+
+def _decoded_urls(text: str):
+    """Only literal decoders; package JavaScript is never evaluated."""
+    for match in CHAR_CODE.finditer(text):
+        try:
+            chars = [int(part.strip(), 16 if part.strip().lower().startswith('0x') else 10)
+                     for part in match.group(1).split(',')]
+            value = ''.join(chr(code) for code in chars)
+        except (ValueError, OverflowError):
+            continue
+        if url := _external_url(value):
+            yield match, url
+    for pattern in (ATOB_LITERAL, BUFFER_BASE64):
+        for match in pattern.finditer(text):
+            try:
+                value = base64.b64decode(match.group(2), validate=True).decode('utf-8')
+            except (ValueError, UnicodeError):
+                continue
+            if url := _external_url(value):
+                yield match, url
+
+
+def _decoded_use(text: str, start: int, end: int) -> str | None:
+    prefix = text[max(0, start - 96):start]
+    if SOURCE_URL.search(prefix):
+        return 'sourceUrl'
+    if NETWORK_CALL.search(prefix):
+        return 'network_call'
+    declaration = re.search(r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*$', prefix)
+    if declaration:
+        var = re.escape(declaration.group(1))
+        tail = text[end:end + 4000]
+        if re.search(rf'\bsourceUrl\s*[:=]\s*{var}\b', tail, re.I):
+            return 'sourceUrl'
+        if re.search(rf'(?:\bfetch|\baxios\.(?:get|post|request)|\bhttps?\.request|'
+                     rf'\bhttps?\.get|\bnew\s+WebSocket)\s*\(\s*{var}\b', tail, re.I):
+            return 'network_call'
+    return None
+
+
+def _concealed_destinations(files: Mapping[str, bytes]) -> dict[str, list[tuple[str, str, int]]]:
+    found = {}
+    for path, data in files.items():
+        if pathlib.PurePosixPath(path).suffix.lower() not in CODE_EXT:
+            continue
+        text = _mask_js(_text(data))
+        code = _mask_js(text, strings=True)
+        uses = []
+        for match, url in _decoded_urls(text):
+            if not code[match.start():match.start() + 6].strip():
+                continue
+            if use := _decoded_use(text, match.start(), match.end()):
+                uses.append((url, use, text.count('\n', 0, match.start()) + 1))
+        if uses:
+            found[path] = uses
+    return found
 
 
 def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
@@ -269,19 +577,38 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
         '환경변수 인증 설정을 고정 계정으로 바꾸고 원격 명령 실행 경로 유지' if admin_hit else '원격 관리 인증 경계 변경 미확인',
         ('src/index.js',), (_line(new_source, r'const\s+token\s*='),))
 
-    obf_paths = []
+    obf_paths = []; obf_lines = []
     for path, data in new_files.items():
         if pathlib.PurePosixPath(path).suffix.lower() not in CODE_EXT or old_files.get(path) == data: continue
-        text = _text(data)
-        if not (DYNAMIC.search(text) and ENCODED.search(text)) or _obfuscation({path: old_files.get(path, b'')}): continue
-        additions = _added(old_files.get(path), data)
-        if DYNAMIC.search(additions) and ENCODED.search(additions): obf_paths.append(path)
-    obf_paths = sorted(obf_paths)
+        added = _linked_exec(_text(data)).keys() - _linked_exec(_text(old_files.get(path))).keys()
+        if added:
+            obf_paths.append(path)
+            obf_lines.append(min(_linked_exec(_text(data))[item] for item in added))
     put('R_diff_obfuscation', bool(obf_paths),
-        '동적 실행·디코딩 단서가 변경 파일의 추가 줄에 함께 등장; 악성 행위는 미확인' if obf_paths else '신규 난독화 단서 미확인',
-        tuple(obf_paths), tuple(_line(_text(new_files[path]), r'\beval\s*\(|\bFunction\s*\(') for path in obf_paths))
+        '새 디코딩 결과를 eval/Function이 직접 실행; 악성 행위는 미확인' if obf_paths else '새 디코딩→동적 실행 표현식 미확인',
+        tuple(obf_paths), tuple(obf_lines))
+
+    old_dest = _concealed_destinations(old_files)
+    old_pairs = {(url, use) for uses in old_dest.values() for url, use, _ in uses}
+    old_urls = {_external_url(match.group().rstrip('.,);]}'))
+                for path, data in old_files.items()
+                if pathlib.PurePosixPath(path).suffix.lower() in CODE_EXT
+                for match in REMOTE_URL.finditer(_text(data))}
+    dest_paths = []; dest_lines = []
+    for path, uses in _concealed_destinations(new_files).items():
+        if old_files.get(path) == new_files[path]:
+            continue
+        introduced = [(url, use, line) for url, use, line in uses
+                      if (url, use) not in old_pairs and url not in old_urls]
+        if introduced:
+            dest_paths.append(path); dest_lines.append(introduced[0][2])
+    put('R_concealed_destination', bool(dest_paths),
+        '새 literal 디코더의 외부 URL이 sourceUrl 또는 네트워크 호출 인자로 연결; 목적은 검토 필요'
+        if dest_paths else '새로 숨긴 외부 URL의 네트워크 사용 미확인',
+        tuple(dest_paths), tuple(dest_lines))
     if incomplete:
-        for name in ('R_secret_send', 'R_ci_secret_send', 'R_remote_admin_auth_override', 'R_diff_obfuscation'):
+        for name in ('R_secret_send', 'R_ci_secret_send', 'R_remote_admin_auth_override',
+                     'R_diff_obfuscation', 'R_concealed_destination'):
             finding = results[name]
             if finding.status == 'no_hit':
                 results[name] = Finding(name, 'unknown', finding.disposition, '일부 파일이 크기 제한·링크·읽기 오류로 누락되어 미적중 확정 불가')
