@@ -31,6 +31,63 @@ RULES = (
 )
 
 
+def _mask_js(source: str, *, strings: bool = False) -> str:
+    """Mask comments and optionally strings without changing source offsets.
+
+    This is a bounded lexical filter, not a JavaScript parser. Template
+    interpolation is deliberately not interpreted.
+    """
+    out = list(source)
+    index = 0
+    quote = None
+    escaped = False
+    while index < len(source):
+        char = source[index]
+        if quote is not None:
+            if strings and char != "\n":
+                out[index] = " "
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"', "`"):
+            quote = char
+            if strings:
+                out[index] = " "
+            index += 1
+            continue
+        if source.startswith("//", index):
+            end = source.find("\n", index)
+            end = len(source) if end < 0 else end
+            out[index:end] = " " * (end - index)
+            index = end
+            continue
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            end = len(source) if end < 0 else end + 2
+            for cursor in range(index, end):
+                if source[cursor] != "\n":
+                    out[cursor] = " "
+            index = end
+            continue
+        index += 1
+    return "".join(out)
+
+
+def _line_ending_only(old: bytes | None, new: bytes | None) -> bool:
+    """Ignore a pure CRLF/LF edit only when no JS literal can span lines."""
+    if old is None or new is None or old == new:
+        return False
+    if old.replace(b"\r\n", b"\n") != new.replace(b"\r\n", b"\n"):
+        return False
+    # Template literals and escaped newlines can encode line endings as data.
+    return b"`" not in old + new and b"\\\r\n" not in old + new and b"\\\n" not in old + new
+
+
 def _pkg(files: Mapping[str, bytes]) -> dict | None:
     try:
         value = json.loads(files["package.json"])
@@ -138,7 +195,8 @@ def _top_args(body: str) -> list[str]:
 
 def _execution_args(source: str):
     """Yield only command and argv expressions; never option objects."""
-    for match in PROCESS_CALL.finditer(source):
+    executable = _mask_js(source, strings=True)
+    for match in PROCESS_CALL.finditer(executable):
         body = _call_body(source, match.end() - 1)
         if body is None:
             continue
@@ -149,7 +207,10 @@ def _execution_args(source: str):
 
 def _assigned_stage_vars(source: str, basename: str) -> set[str]:
     """Follow up to two simple local aliases from a literal stage basename."""
-    assignments = re.findall(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]{1,500})", source)
+    pattern = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]{1,500})")
+    executable = _mask_js(source, strings=True)
+    assignments = [(match.group(1), match.group(2)) for match in pattern.finditer(source)
+                   if executable[match.start():match.start() + 5].strip()]
     names: set[str] = set()
     for _ in range(3):
         for name, expression in assignments:
@@ -172,18 +233,24 @@ def _fold_simple_literal_addition(source: str) -> str:
 
 
 def _encoded_file_exec(source: str) -> set[str]:
+    source = _mask_js(source)
+    executable = _mask_js(source, strings=True)
     encoded = {}
     for match in BASE64_ASSIGN.finditer(source):
+        if not executable[match.start():match.start() + 5].strip():
+            continue
         try:
             data = base64.b64decode(match.group(3), validate=True)
         except ValueError:
             continue
         if len(data) >= 384:
             encoded[match.group(1)] = hashlib.sha256(data).hexdigest()
-    if not encoded or not PROCESS_MODULE.search(source):
+    if not encoded or not any(executable[match.start():match.start() + 7].strip()
+                              for match in PROCESS_MODULE.finditer(source)):
         return set()
     written = {match.group(1): encoded[match.group(2)]
-               for match in WRITE_DECODE.finditer(source) if match.group(2) in encoded}
+               for match in WRITE_DECODE.finditer(source)
+               if match.group(2) in encoded and executable[match.start():match.start() + 5].strip()}
     if not written:
         return set()
     executed = set()
@@ -195,8 +262,11 @@ def _encoded_file_exec(source: str) -> set[str]:
 
 
 def _native_loader(source: str, changed_paths: set[str], present_paths: set[str]) -> bool:
-    code = _fold_simple_literal_addition(source)
+    code = _fold_simple_literal_addition(_mask_js(source))
+    executable = _mask_js(code, strings=True)
     for call in NATIVE_LAUNCH.finditer(code):
+        if not executable[call.start():call.start() + 7].strip():
+            continue
         body = _call_body(code, call.end() - 1)
         args = _top_args(body) if body is not None else []
         if len(args) < 2:
@@ -210,7 +280,10 @@ def _native_loader(source: str, changed_paths: set[str], present_paths: set[str]
 
 def _second_stage(source: str, changed_paths: set[str], present_paths: set[str],
                   entry_path: str) -> tuple[str, ...]:
-    if not PROCESS_MODULE.search(source) or not PROCESS_CALL.search(source):
+    source = _mask_js(source)
+    executable = _mask_js(source, strings=True)
+    if not any(executable[match.start():match.start() + 7].strip()
+               for match in PROCESS_MODULE.finditer(source)) or not PROCESS_CALL.search(executable):
         return ()
     hits = []
     executable_args = tuple(" ".join(args) for args in _execution_args(source))
@@ -238,6 +311,11 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
     if changed_paths is None:
         changed_paths = {path for path in set(old_files) | set(new_files)
                          if old_files.get(path) != new_files.get(path)}
+    # Line-ending-only edits to ordinary JS cannot introduce a new stage.
+    # Keep template literals and escaped newlines, whose source text can be data.
+    changed_paths = {path for path in changed_paths
+                     if PurePosixPath(path).suffix.lower() not in {".js", ".cjs", ".mjs"}
+                     or not _line_ending_only(old_files.get(path), new_files.get(path))}
     if new_present_paths is None:
         new_present_paths = set(new_files)
     hits: dict[str, list[str]] = {rule: [] for rule in RULES}

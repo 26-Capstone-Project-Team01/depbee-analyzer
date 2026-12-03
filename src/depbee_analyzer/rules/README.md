@@ -1,17 +1,20 @@
-# npm 버전 diff 규칙 스캔
+# npm 버전 diff 규칙 스캔 — 최종 실험 후보
 
-`diff_scan.py`는 같은 패키지의 이전·대상 버전에서 **새로 생긴 행위**를 정적으로 찾는다. 두 버전의 추출된 파일을 읽으며 패키지 코드나 설치 스크립트를 실행하지 않는다. 결과는 모델 feature와 별도인 규칙 판정이다.
+같은 npm 패키지의 이전판과 새판에서 **새로 도달하거나 변경된 실행 경로**를 정적으로 비교한다. 입력 tarball의 신원·해시 검증과 안전한 추출은 호출 측의 책임이다. 패키지 코드와 설치 훅은 실행하지 않는다. 이 규칙 결과는 ML 입력과 별도이며, **모든 적중은 검토 경고(`review`)**다. 단독으로 악성 확정이나 자동 차단을 하지 않는다.
 
-| 규칙 | 적중 조건 | 우려사항 |
+| 활성 규칙 | diff에서 찾는 연결 | 판정 한계 |
 |---|---|---|
-| `R_download_exec` **필수** | 새 설치 훅이 내려받은 파일을 실행하거나 `curl`/`wget` 표준출력을 곧바로 `sh`/`bash`/`node`에 연결 | 정상 설치기도 가능하므로 **검토** |
-| `R_secret_send` **필수** | 새 설치 훅의 직접 명령이나 직접 참조한 Node 파일에서 자격정보 원천이 외부 POST 본문으로 이어짐 | 자격정보 파일·민감 환경변수·전체 환경을 대상으로 함. 정적 변수 추적의 오탐 가능성이 남아 **검토 전용** |
-| `R_install_root_wipe` | 설치 훅에 `rm -rf --no-preserve-root /` 추가 | 실행·삭제 성공은 권한과 플랫폼에 따라 다름 |
-| `R_diff_obfuscation` | 이전 버전에 없던 디코딩 결과가 같은 표현식의 `eval`/`Function`으로 바로 전달됨 | 난독화만으로 악성 확정 불가. **검토** |
-| `R_concealed_destination` | 새 `String.fromCharCode` 또는 base64 literal이 외부 HTTP(S) 주소로 정적으로 해독되고 `sourceUrl` 속성이나 네트워크 호출 인자로 연결됨 | 주소의 목적과 실제 호출 여부는 별도 검토. **검토** |
-| `R_install_opaque_child` | 새 설치 훅이 직접 참조하는 난독화된 JS 파일에 분리 실행 옵션이 달린 `spawn`/`exec` 형태의 호출이 추가됨 | 프로세스 API의 실제 출처와 실행 성공은 확인하지 못함. **검토** |
+| `R_download_exec` | 새 설치 훅의 `curl`/`wget` 결과와 동일 경로의 실행, 또는 다운로드 출력을 셸·Node로 연결 | 정상 설치기에서도 가능 |
+| `R_secret_send` | 새 설치 경로의 자격정보 원천과 외부 전송 인자를 연결 | 정적 변수·인자 추적 범위가 제한됨 |
+| `R_new_gyp_command_exec` | 새로 설치 과정에 도달하는 `.gyp`/`.gypi`에서 명령 치환 또는 조건식의 프로세스 호출을 확인 | 동적 경로와 일부 GYP 구문은 해석하지 못함 |
+| `R_install_second_stage_process` | 설치 진입 JS의 프로세스 실행 인자와 신판에서 변경된 부속 실행 파일을 연결 | 정상 빌드·검사 실행도 경고할 수 있음 |
+| `R_install_encoded_file_exec` | 설치 진입 JS의 긴 base64 데이터, 파일 기록, 그 파일 실행을 연결 | 복원된 내용의 악성 여부는 별도 확인 필요 |
+| `R_install_native_loader` | 설치 진입 JS의 OS 네이티브 로더 호출과 변경된 DLL 인자를 연결 | Windows 실행 경로 및 실제 로드 여부는 미확인 |
+| `R_diff_obfuscation` | 새 디코딩 결과를 `eval`/`Function`에 바로 전달 | 난독화 자체가 악성이라는 뜻은 아님 |
 
-실험 규칙 묶음 `2026-12-03.1-experimental`에서는 사례별 조건에 가까웠던 `R_ci_secret_send`와 `R_remote_admin_auth_override`를 활성 목록에서 제외했다. `R_credential_endpoint_switch`는 요청 대상과 설정값의 연결을 검증할 때까지 별도 후보로 둔다. 설치 훅에서 유출·삭제·별도 실행 경로가 보여도 이는 **코드 근거**이며 실행 성공이나 침해 경위를 확정하지 않는다. 규칙 적중만으로 최종 악성 판정을 내리지 않는다. `R_secret_send`와 `R_install_opaque_child`는 설치 훅이 직접 가리키는 파일만 따라가며 import한 helper나 동적으로 만든 경로는 추적하지 않는다. JavaScript 호출·변수 연결은 범위가 제한된 정적 검사다. 확인하지 못한 구문은 미탐할 수 있으므로 규칙 미적중을 안전 판정으로 쓰지 않는다. 이전 버전에 이미 있던 디코딩 표현식이나 URL·사용 관계는 변경되지 않은 것으로 처리해 번들 한 줄의 무관한 변경이 적중하지 않도록 한다.
+기본 세트에서 `R_install_root_wipe`를 제외했다. 문자열 출력도 루트 삭제로 오인해 높은 확신 경고를 낸 재현 사례가 있다. `R_concealed_destination`과 `R_install_opaque_child`는 독립 양성 근거가 없고 정상 사용·특정 난독화 스타일에 대한 경고 위험이 커 제외했다. 과거 후보 코드는 이전 실험 브랜치에 남아 있다. 의존성 선언만 추가된 diff에는 이 일곱 규칙이 경고하지 않는다.
+
+설치 경로 검사는 JS 주석·문서용 문자열을 실행 코드로 오인하지 않도록 제외한다. 보통 JS 파일에서 CRLF/LF만 다른 경우는 새 부속 파일로 세지 않는다. 템플릿 문자열이나 줄연결이 있는 파일은 값이 달라질 수 있어 이 예외를 적용하지 않는다. 이 처리는 제한된 정적 구문 검사이며 완전한 JavaScript 해석이 아니다. 파일 누락·크기 초과 등으로 확인할 수 없는 경우 `unknown`을 반환하며, `no_hit`도 안전 판정은 아니다.
 
 ```bash
 python -m depbee_analyzer.rules.diff_scan \
@@ -19,4 +22,4 @@ python -m depbee_analyzer.rules.diff_scan \
   --target-dir /path/to/new/package
 ```
 
-Python에서는 `from depbee_analyzer.rules.diff_scan import scan_pair, scan_pair_dirs`로 호출한다. `scan_pair`는 상대경로→bytes 맵 두 개를 받고, `scan_pair_dirs`는 두 추출 디렉터리를 받는다. 입력 tarball의 출처·해시 검증과 안전한 추출은 호출 측에서 수행한다. 파일 누락이나 다른 패키지명은 `unknown`으로 표시하며, 이를 음성 판정으로 바꾸지 않는다.
+Python에서는 `scan_pair(old_files, new_files)`에 상대경로→bytes 맵 두 개를 전달하거나 `scan_pair_dirs`에 추출된 두 디렉터리를 전달한다.

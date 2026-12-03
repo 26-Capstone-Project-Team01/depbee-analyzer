@@ -8,7 +8,6 @@ model features and do not alter any model input schema.
 from __future__ import annotations
 
 import argparse
-import base64
 import ipaddress
 import json
 import pathlib
@@ -18,39 +17,26 @@ from dataclasses import asdict, dataclass
 from typing import Mapping
 from urllib.parse import urlsplit
 
-from . import gyp_reachability, install_chains, install_opaque_child
+from . import gyp_reachability, install_chains
 
-RULESET_VERSION = '2026-12-03.4-gyp-reachability-experimental'
+RULESET_VERSION = '2026-12-03.5-final-review-experimental'
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 80 * 1024 * 1024
 CODE_EXT = {'.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'}
 RULES = (
     ('R_download_exec', 'review', '설치 명령이 명시적으로 받은 파일을 그대로 실행'),
     ('R_secret_send', 'review', '설치 경로가 자격정보를 읽어 외부로 전송'),
-    ('R_install_root_wipe', 'high_evidence', '설치 훅에 루트 삭제 명령 추가'),
     ('R_new_gyp_command_exec', 'review', '새로 도달하는 GYP 입력이 명령 치환 또는 Python 조건식으로 프로세스를 호출'),
     ('R_install_second_stage_process', 'review', '새 설치 진입 파일이 변경된 부속 파일과 프로세스 실행을 연결'),
     ('R_install_encoded_file_exec', 'review', '새 설치 진입 파일이 긴 인코딩 내용을 파일로 복원해 실행'),
     ('R_install_native_loader', 'review', '새 설치 진입 파일이 변경된 native 파일을 OS 로더로 호출'),
     ('R_diff_obfuscation', 'review', '새 디코딩 결과를 동적 실행하는 코드 추가'),
-    ('R_concealed_destination', 'review', '새로 숨긴 외부 URL이 네트워크·sourceUrl 입력에 연결'),
-    ('R_install_opaque_child', 'review', '새 설치 훅에서 난독화된 분리 실행 형태 호출 확인'),
 )
-ROOT_WIPE = re.compile(r'\brm\s+-rf\s+--no-preserve-root\s+/(?=\s|;|&|[\'\"]|$)', re.I)
 LINKED_EXEC = re.compile(
     r'\b(?:eval|(?:new\s+)?Function)\s*\(\s*(?:decodeURIComponent\s*\(\s*)?'
     r'(?:atob|Buffer\.from|String\.fromCharCode)\s*\([^)]{1,512}\)'
     r'(?:\.toString\s*\([^)]{0,40}\))?', re.I,
 )
-CHAR_CODE = re.compile(r'\bString\.fromCharCode\s*\(\s*((?:0x[\da-fA-F]+|\d+)'
-                       r'(?:\s*,\s*(?:0x[\da-fA-F]+|\d+)){7,})\s*\)')
-ATOB_LITERAL = re.compile(r'\batob\s*\(\s*([\'\"])([A-Za-z\d+/=]{12,4096})\1\s*\)')
-BUFFER_BASE64 = re.compile(r'\bBuffer\.from\s*\(\s*([\'\"])([A-Za-z\d+/=]{12,4096})\1\s*,\s*'
-                           r'([\'\"])base64\3\s*\)\.toString\s*\(\s*'
-                           r'(?:[\'\"](?:utf-?8|ascii)[\'\"])?\s*\)', re.I)
-NETWORK_CALL = re.compile(r'(?:\bfetch|\baxios\.(?:get|post|request)|\bhttps?\.request|'
-                          r'\bhttps?\.get|\bnew\s+WebSocket)\s*\(\s*$', re.I)
-SOURCE_URL = re.compile(r'\bsourceUrl\s*[:=]\s*$', re.I)
 REMOTE_URL = re.compile(r'https?://(?!localhost(?=[:/]|$)|127\.0\.0\.1(?=[:/]|$)|\[::1\](?=[:/]|$))[^\s"\']+', re.I)
 
 
@@ -469,66 +455,6 @@ def _external_url(value: str) -> str | None:
     return value
 
 
-def _decoded_urls(text: str):
-    """Only literal decoders; package JavaScript is never evaluated."""
-    for match in CHAR_CODE.finditer(text):
-        try:
-            chars = [int(part.strip(), 16 if part.strip().lower().startswith('0x') else 10)
-                     for part in match.group(1).split(',')]
-            value = ''.join(chr(code) for code in chars)
-        except (ValueError, OverflowError):
-            continue
-        if url := _external_url(value):
-            yield match, url
-    for pattern in (ATOB_LITERAL, BUFFER_BASE64):
-        for match in pattern.finditer(text):
-            try:
-                value = base64.b64decode(match.group(2), validate=True).decode('utf-8')
-            except (ValueError, UnicodeError):
-                continue
-            if url := _external_url(value):
-                yield match, url
-
-
-def _decoded_use(text: str, start: int, end: int) -> str | None:
-    prefix = text[max(0, start - 96):start]
-    if SOURCE_URL.search(prefix):
-        return 'sourceUrl'
-    if NETWORK_CALL.search(prefix):
-        return 'network_call'
-    declaration = re.search(r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*$', prefix)
-    if declaration:
-        var = re.escape(declaration.group(1))
-        tail = text[end:end + 4000]
-        if re.search(rf'\bsourceUrl\s*[:=]\s*{var}\b', tail, re.I):
-            return 'sourceUrl'
-        if re.search(rf'(?:\bfetch|\baxios\.(?:get|post|request)|\bhttps?\.request|'
-                     rf'\bhttps?\.get|\bnew\s+WebSocket)\s*\(\s*{var}\b', tail, re.I):
-            return 'network_call'
-    return None
-
-
-def _concealed_destinations(files: Mapping[str, bytes]) -> dict[str, list[tuple[str, str, int]]]:
-    found = {}
-    for path, data in files.items():
-        if pathlib.PurePosixPath(path).suffix.lower() not in CODE_EXT:
-            continue
-        raw = _text(data)
-        if not (CHAR_CODE.search(raw) or ATOB_LITERAL.search(raw) or BUFFER_BASE64.search(raw)):
-            continue
-        text = _mask_js(raw)
-        code = _mask_js(text, strings=True)
-        uses = []
-        for match, url in _decoded_urls(text):
-            if not code[match.start():match.start() + 6].strip():
-                continue
-            if use := _decoded_use(text, match.start(), match.end()):
-                uses.append((url, use, text.count('\n', 0, match.start()) + 1))
-        if uses:
-            found[path] = uses
-    return found
-
-
 def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
               *, incomplete: bool = False,
               changed_paths: set[str] | None = None,
@@ -562,13 +488,6 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
     put('R_secret_send', secret_hit,
         '변경된 설치 경로가 자격정보 읽기와 외부 전송을 연결' if secret_hit else '신규 설치 경로의 자격정보 전송 미확인',
         target_paths, tuple(_line(_text(new_files.get(path)), r'\.npmrc|gh\s+auth\s+token') for path in target_paths))
-
-    old_install = '\n'.join(_install_scripts(old_pkg).values())
-    new_install = '\n'.join(_install_scripts(new_pkg).values())
-    wipe_hit = package_changed and bool(ROOT_WIPE.search(new_install)) and not ROOT_WIPE.search(old_install)
-    put('R_install_root_wipe', wipe_hit,
-        '설치 훅에 루트 디렉터리 재귀·강제 삭제 명령 추가' if wipe_hit else '신규 루트 삭제 명령 미확인',
-        ('package.json',), (_line(_text(new_files['package.json']), r'--no-preserve-root'),))
 
     gyp_result = gyp_reachability.scan_pair(
         old_files, new_files, old_pkg, new_pkg, incomplete=incomplete,
@@ -618,34 +537,11 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
         '새 디코딩 결과를 eval/Function이 직접 실행; 악성 행위는 미확인' if obf_paths else '새 디코딩→동적 실행 표현식 미확인',
         tuple(obf_paths), tuple(obf_lines))
 
-    dest_paths = []; dest_lines = []
-    for path, uses in _concealed_destinations(changed_code).items():
-        # Compare the same path only. A URL elsewhere in the old package does
-        # not make a newly reachable decoded destination old behavior.
-        prior_uses = _concealed_destinations({path: old_files[path]}).get(path, []) if path in old_files else []
-        old_pairs = {(url, use) for url, use, _ in prior_uses}
-        introduced = [(url, use, line) for url, use, line in uses
-                      if (url, use) not in old_pairs]
-        if introduced:
-            dest_paths.append(path); dest_lines.append(introduced[0][2])
-    put('R_concealed_destination', bool(dest_paths),
-        '새 literal 디코더의 외부 URL이 sourceUrl 또는 네트워크 호출 인자로 연결; 목적은 검토 필요'
-        if dest_paths else '새로 숨긴 외부 URL의 네트워크 사용 미확인',
-        tuple(dest_paths), tuple(dest_lines))
-    opaque = install_opaque_child.scan_pair(old_files, new_files)
-    if opaque.status == 'unknown':
-        results['R_install_opaque_child'] = Finding(
-            'R_install_opaque_child', 'unknown', 'review', opaque.reason)
-    else:
-        put('R_install_opaque_child', opaque.status == 'hit', opaque.reason,
-            opaque.paths, tuple(_line(_text(new_files.get(path)), r'\b(?:spawn|exec)\s*\(')
-                                for path in opaque.paths))
     if incomplete:
         for name in ('R_secret_send',
                      'R_install_second_stage_process', 'R_install_encoded_file_exec',
                      'R_install_native_loader',
-                     'R_diff_obfuscation', 'R_concealed_destination',
-                     'R_install_opaque_child'):
+                     'R_diff_obfuscation'):
             finding = results[name]
             if finding.status == 'no_hit':
                 results[name] = Finding(name, 'unknown', finding.disposition, '일부 파일이 크기 제한·링크·읽기 오류로 누락되어 미적중 확정 불가')
