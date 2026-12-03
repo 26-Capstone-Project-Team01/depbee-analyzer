@@ -23,6 +23,60 @@ def opaque_launcher(detached_in_spawn: bool) -> bytes:
     return ("const {spawn}=require('node:child_process');" + assignments + call).encode()
 
 
+def test_gyp_command_rule_requires_new_install_reachability():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "echo ready")
+    new["binding.gyp"] = (
+        b'{"targets":[{"target_name":"x","type":"none",'
+        b'"sources":["<!(node index.js > /dev/null 2>&1 && echo stub.c)"]}]}'
+    )
+    new["index.js"] = b"console.log('new build behavior')"
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "hit"
+    assert findings(new, new)["R_new_gyp_command_exec"].status == "no_hit"
+    native_build = {**new, "binding.gyp": b'{"targets":[{"sources":["addon.cc"]}]}' }
+    assert findings(old, native_build)["R_new_gyp_command_exec"].status == "no_hit"
+    custom_install = json.loads(new["package.json"])
+    custom_install["scripts"]["install"] = "node custom-install.js"
+    replaced = {**new, "package.json": json.dumps(custom_install).encode()}
+    assert findings(old, replaced)["R_new_gyp_command_exec"].status == "no_hit"
+    disabled = json.loads(new["package.json"])
+    disabled["gypfile"] = False
+    assert findings(old, {**new, "package.json": json.dumps(disabled).encode()})[
+        "R_new_gyp_command_exec"
+    ].status == "no_hit"
+    custom_install["scripts"]["install"] = "node-gyp rebuild"
+    explicit = {**new, "package.json": json.dumps(custom_install).encode()}
+    assert findings(old, explicit)["R_new_gyp_command_exec"].status == "hit"
+    missing = {key: value for key, value in new.items() if key != "index.js"}
+    assert findings(old, missing)["R_new_gyp_command_exec"].status == "unknown"
+
+
+def test_gyp_command_rule_catches_changed_reachable_js_with_old_gyp():
+    old = package("sample", "1.0.0", "echo ready")
+    old["binding.gyp"] = b'{"sources":["<!(node index.js && echo stub.c)"]}'
+    old["index.js"] = b"console.log('before')"
+    new = {**old, "index.js": b"console.log('after')"}
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "hit"
+
+
+def test_install_payload_process_requires_changed_entry_process_and_payload():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "node loader.js")
+    new["loader.js"] = (
+        b"const {execFileSync}=require('child_process'); "
+        b"execFileSync('bun',['payload.js']);"
+    )
+    new["payload.js"] = b"console.log('payload')"
+    assert findings(old, new)["R_install_payload_process"].status == "hit"
+    assert findings(new, new)["R_install_payload_process"].status == "no_hit"
+    no_process = {**new, "loader.js": b"console.log('payload.js')"}
+    assert findings(old, no_process)["R_install_payload_process"].status == "no_hit"
+    preexisting_payload = {**old, "payload.js": new["payload.js"]}
+    assert findings(preexisting_payload, new)["R_install_payload_process"].status == "hit"
+    missing_entry = {key: value for key, value in new.items() if key != "loader.js"}
+    assert findings(old, missing_entry)["R_install_payload_process"].status == "unknown"
+
+
 def test_opaque_install_child_requires_new_install_reachability_and_call_options():
     old = package("sample", "1.0.0", "echo ready")
     old["scripts/launch.cjs"] = opaque_launcher(True)
@@ -187,6 +241,13 @@ def test_concealed_base64_url_as_fetch_argument_and_localhost_exclusion():
     assert findings(old, new)["R_concealed_destination"].status == "hit"
     new["send.js"] = b"fetch(atob('aHR0cDovL2xvY2FsaG9zdC9wYXRo'));"
     assert findings(old, new)["R_concealed_destination"].status == "no_hit"
+
+
+def test_concealed_destination_detects_new_use_of_old_documented_url():
+    old = package("sample", "1.0.0", "echo ready")
+    old["README.md"] = b"Docs: https://relay.example/path"
+    new = {**old, "send.js": b"fetch(atob('aHR0cHM6Ly9yZWxheS5leGFtcGxlL3BhdGg='));"}
+    assert findings(old, new)["R_concealed_destination"].status == "hit"
 
 
 def test_different_package_identity_is_unknown():
