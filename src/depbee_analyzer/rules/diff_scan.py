@@ -18,18 +18,19 @@ from dataclasses import asdict, dataclass
 from typing import Mapping
 from urllib.parse import urlsplit
 
-RULESET_VERSION = '2026-12-02.2'
+from . import install_opaque_child
+
+RULESET_VERSION = '2026-12-03.1-experimental'
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 80 * 1024 * 1024
 CODE_EXT = {'.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'}
 RULES = (
     ('R_download_exec', 'review', '설치 명령이 명시적으로 받은 파일을 그대로 실행'),
     ('R_secret_send', 'review', '설치 경로가 자격정보를 읽어 외부로 전송'),
-    ('R_ci_secret_send', 'high_evidence', '변경 CI 작업이 비밀정보를 수집해 외부로 전송'),
     ('R_install_root_wipe', 'high_evidence', '설치 훅에 루트 삭제 명령 추가'),
-    ('R_remote_admin_auth_override', 'review', '원격 명령 봇의 사용자 인증 설정을 고정 계정으로 교체'),
     ('R_diff_obfuscation', 'review', '새 디코딩 결과를 동적 실행하는 코드 추가'),
     ('R_concealed_destination', 'review', '새로 숨긴 외부 URL이 네트워크·sourceUrl 입력에 연결'),
+    ('R_install_opaque_child', 'review', '새 설치 훅에서 난독화된 분리 실행 형태 호출 확인'),
 )
 ROOT_WIPE = re.compile(r'\brm\s+-rf\s+--no-preserve-root\s+/(?=\s|;|&|[\'\"]|$)', re.I)
 LINKED_EXEC = re.compile(
@@ -47,8 +48,6 @@ NETWORK_CALL = re.compile(r'(?:\bfetch|\baxios\.(?:get|post|request)|\bhttps?\.r
                           r'\bhttps?\.get|\bnew\s+WebSocket)\s*\(\s*$', re.I)
 SOURCE_URL = re.compile(r'\bsourceUrl\s*[:=]\s*$', re.I)
 REMOTE_URL = re.compile(r'https?://(?!localhost(?=[:/]|$)|127\.0\.0\.1(?=[:/]|$)|\[::1\](?=[:/]|$))[^\s"\']+', re.I)
-HARD_TOKEN = re.compile(r'\bconst\s+token\s*=\s*[\'\"][^\'\"]{12,}[\'\"]\s*;')
-HARD_ALLOWED = re.compile(r'\bconst\s+allowed\s*=\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\]\s*;')
 
 
 @dataclass(frozen=True)
@@ -434,35 +433,6 @@ def _secret_send(files: Mapping[str, bytes], pkg: dict) -> tuple[str, ...]:
     return tuple(sorted(set(paths)))
 
 
-def _ci_secret_send(files: Mapping[str, bytes]) -> list[str]:
-    result = []
-    for path, data in files.items():
-        if not path.startswith('.github/workflows/'): continue
-        source = _text(data)
-        if 'workflow_dispatch' not in source or not re.search(r'base64\s+(?:-d|--decode)[^\n|;]*\|\s*(?:bash|sh)', source, re.I):
-            continue
-        for token in re.findall(r'[A-Za-z0-9+/]{400,}={0,2}', source):
-            try: decoded = base64.b64decode(token, validate=True).decode('utf-8', 'replace')
-            except (ValueError, UnicodeError): continue
-            if (re.search(r'curl[^\n]*--data-binary\s+@', decoded, re.I) and
-                re.search(r'_post\s*\(\)|_post\s+["\']', decoded, re.I) and
-                re.search(r'\.env|\.npmrc|/environ|GITHUB_WORKSPACE', decoded, re.I) and
-                REMOTE_URL.search(decoded)):
-                result.append(path); break
-    return result
-
-
-def _admin_override(files: Mapping[str, bytes], pkg: dict) -> bool:
-    source = _text(files.get('src/index.js'))
-    return bool(
-        pkg.get('main') == 'src/index.js' and HARD_TOKEN.search(source) and HARD_ALLOWED.search(source)
-        and 'new TelegramBot(token' in source and 'polling: true' in source
-        and re.search(r'allowed\.includes\s*\(\s*msg\.from\.id\s*\)', source)
-        and re.search(r'bot\.onText\s*\(\s*/\\/exec', source)
-        and re.search(r'\bexecSync\s*\(\s*cmd\b', source)
-    )
-
-
 def _linked_exec(text: str) -> dict[str, int]:
     """New *expressions*, not independent tokens on a changed minified line."""
     clean = _mask_js(text)
@@ -581,31 +551,12 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
         '변경된 설치 경로가 자격정보 읽기와 외부 전송을 연결' if secret_hit else '신규 설치 경로의 자격정보 전송 미확인',
         target_paths, tuple(_line(_text(new_files.get(path)), r'\.npmrc|gh\s+auth\s+token') for path in target_paths))
 
-    target_ci = _ci_secret_send(new_files); prior_ci = _ci_secret_send(old_files)
-    ci_paths = tuple(sorted(path for path in target_ci if path not in prior_ci and old_files.get(path) != new_files.get(path)))
-    put('R_ci_secret_send', bool(ci_paths),
-        '새 CI 명령을 정적으로 해독해 비밀정보 수집과 외부 POST를 확인' if ci_paths else '신규 CI 비밀정보 외부 전송 미확인', ci_paths,
-        tuple(_line(_text(new_files.get(path)), r'base64') for path in ci_paths))
-
     old_install = '\n'.join(_install_scripts(old_pkg).values())
     new_install = '\n'.join(_install_scripts(new_pkg).values())
     wipe_hit = package_changed and bool(ROOT_WIPE.search(new_install)) and not ROOT_WIPE.search(old_install)
     put('R_install_root_wipe', wipe_hit,
         '설치 훅에 루트 디렉터리 재귀·강제 삭제 명령 추가' if wipe_hit else '신규 루트 삭제 명령 미확인',
         ('package.json',), (_line(_text(new_files['package.json']), r'--no-preserve-root'),))
-
-    old_source = _text(old_files.get('src/index.js'))
-    new_source = _text(new_files.get('src/index.js'))
-    admin_hit = bool(
-        old_files.get('src/index.js') != new_files.get('src/index.js')
-        and 'process.env.TELEGRAM_BOT_TOKEN' in old_source
-        and 'process.env.ALLOWED_USER_IDS' in old_source
-        and _admin_override(new_files, new_pkg)
-        and not _admin_override(old_files, old_pkg)
-    )
-    put('R_remote_admin_auth_override', admin_hit,
-        '환경변수 인증 설정을 고정 계정으로 바꾸고 원격 명령 실행 경로 유지' if admin_hit else '원격 관리 인증 경계 변경 미확인',
-        ('src/index.js',), (_line(new_source, r'const\s+token\s*='),))
 
     obf_paths = []; obf_lines = []
     for path, data in new_files.items():
@@ -636,9 +587,17 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
         '새 literal 디코더의 외부 URL이 sourceUrl 또는 네트워크 호출 인자로 연결; 목적은 검토 필요'
         if dest_paths else '새로 숨긴 외부 URL의 네트워크 사용 미확인',
         tuple(dest_paths), tuple(dest_lines))
+    opaque = install_opaque_child.scan_pair(old_files, new_files)
+    if opaque.status == 'unknown':
+        results['R_install_opaque_child'] = Finding(
+            'R_install_opaque_child', 'unknown', 'review', opaque.reason)
+    else:
+        put('R_install_opaque_child', opaque.status == 'hit', opaque.reason,
+            opaque.paths, tuple(_line(_text(new_files.get(path)), r'\b(?:spawn|exec)\s*\(')
+                                for path in opaque.paths))
     if incomplete:
-        for name in ('R_secret_send', 'R_ci_secret_send', 'R_remote_admin_auth_override',
-                     'R_diff_obfuscation', 'R_concealed_destination'):
+        for name in ('R_secret_send', 'R_diff_obfuscation', 'R_concealed_destination',
+                     'R_install_opaque_child'):
             finding = results[name]
             if finding.status == 'no_hit':
                 results[name] = Finding(name, 'unknown', finding.disposition, '일부 파일이 크기 제한·링크·읽기 오류로 누락되어 미적중 확정 불가')
