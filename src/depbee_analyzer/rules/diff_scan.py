@@ -532,6 +532,7 @@ def _concealed_destinations(files: Mapping[str, bytes]) -> dict[str, list[tuple[
 def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
               *, incomplete: bool = False,
               changed_paths: set[str] | None = None,
+              old_present_paths: set[str] | None = None,
               new_present_paths: set[str] | None = None) -> list[Finding]:
     """Evaluate one pair; package roots are relative-path→bytes maps.
 
@@ -569,7 +570,10 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
         '설치 훅에 루트 디렉터리 재귀·강제 삭제 명령 추가' if wipe_hit else '신규 루트 삭제 명령 미확인',
         ('package.json',), (_line(_text(new_files['package.json']), r'--no-preserve-root'),))
 
-    gyp_result = gyp_reachability.scan_pair(old_files, new_files, old_pkg, new_pkg)
+    gyp_result = gyp_reachability.scan_pair(
+        old_files, new_files, old_pkg, new_pkg, incomplete=incomplete,
+        old_present_paths=old_present_paths,
+        new_present_paths=new_present_paths)
     if gyp_result.status == 'unknown':
         results['R_new_gyp_command_exec'] = Finding(
             'R_new_gyp_command_exec', 'unknown', 'review',
@@ -637,7 +641,7 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
             opaque.paths, tuple(_line(_text(new_files.get(path)), r'\b(?:spawn|exec)\s*\(')
                                 for path in opaque.paths))
     if incomplete:
-        for name in ('R_secret_send', 'R_new_gyp_command_exec',
+        for name in ('R_secret_send',
                      'R_install_second_stage_process', 'R_install_encoded_file_exec',
                      'R_install_native_loader',
                      'R_diff_obfuscation', 'R_concealed_destination',
@@ -670,7 +674,10 @@ def read_root(root: pathlib.Path) -> tuple[dict[str, bytes], list[str]]:
 def scan_pair_dirs(normal_root: pathlib.Path, target_root: pathlib.Path) -> dict:
     old, old_skipped = read_root(normal_root)
     new, new_skipped = read_root(target_root)
-    findings = scan_pair(old, new, incomplete=bool(old_skipped or new_skipped))
+    old_present = set(old) | {item.rsplit(':', 1)[0] for item in old_skipped}
+    new_present = set(new) | {item.rsplit(':', 1)[0] for item in new_skipped}
+    findings = scan_pair(old, new, incomplete=bool(old_skipped or new_skipped),
+                         old_present_paths=old_present, new_present_paths=new_present)
     old_pkg, new_pkg = _package(old), _package(new)
     return {'ruleset_version': RULESET_VERSION,
             'package': (new_pkg or {}).get('name'),

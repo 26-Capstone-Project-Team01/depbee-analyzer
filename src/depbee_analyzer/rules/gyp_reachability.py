@@ -88,13 +88,15 @@ def _node_gyp_directory(args: list[str], cwd: str) -> str | None:
     return directory
 
 
-def _gyp_roots(files: Mapping[str, bytes], pkg: dict) -> tuple[set[str], bool]:
+def _gyp_roots(files: Mapping[str, bytes], pkg: dict,
+               present_paths: set[str] | None = None) -> tuple[set[str], bool]:
     scripts = pkg.get('scripts')
     scripts = {key: value for key, value in scripts.items() if isinstance(value, str)} if isinstance(scripts, dict) else {}
     roots: set[str] = set()
     uncertain = False
     if (not any(key in scripts for key in ('preinstall', 'install'))
-            and pkg.get('gypfile') is not False and 'binding.gyp' in files):
+            and pkg.get('gypfile') is not False
+            and ('binding.gyp' in files or (present_paths is not None and 'binding.gyp' in present_paths))):
         roots.add('binding.gyp')
 
     def visit(name: str, depth: int, seen: set[str]) -> None:
@@ -317,7 +319,10 @@ def _signals(files: Mapping[str, bytes], roots: set[str]) -> tuple[set[GypSignal
             if isinstance(value, str):
                 for command in _expansions(value):
                     references, unresolved = _called_files(command, root_dir)
-                    uncertain |= unresolved
+                    if unresolved:
+                        # An unparsed inline runtime is relevant only when
+                        # this expansion is new or becomes reachable now.
+                        result.add(GypSignal(path, command, 'unresolved', None))
                     for ref in references:
                         result.add(GypSignal(path, command, 'substitution', ref))
 
@@ -328,9 +333,23 @@ def _signals(files: Mapping[str, bytes], roots: set[str]) -> tuple[set[GypSignal
 
 
 def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
-              old_pkg: dict, new_pkg: dict) -> GypResult:
-    old_roots, old_uncertain = _gyp_roots(old_files, old_pkg)
-    new_roots, new_uncertain = _gyp_roots(new_files, new_pkg)
+              old_pkg: dict, new_pkg: dict, *, incomplete: bool = False,
+              old_present_paths: set[str] | None = None,
+              new_present_paths: set[str] | None = None) -> GypResult:
+    old_roots, old_uncertain = _gyp_roots(old_files, old_pkg, old_present_paths)
+    new_roots, new_uncertain = _gyp_roots(new_files, new_pkg, new_present_paths)
+    old_scripts = old_pkg.get('scripts')
+    old_scripts = old_scripts if isinstance(old_scripts, dict) else {}
+    old_implicit_possible = (old_pkg.get('gypfile') is not False
+                             and not any(key in old_scripts for key in ('install', 'preinstall')))
+    if incomplete and old_present_paths is None and not old_roots and new_roots and old_implicit_possible:
+        old_uncertain = True
+    if incomplete and new_present_paths is None and not new_roots:
+        # Without an archive inventory, a size-limited root binding.gyp may
+        # have disappeared from the byte map. Preserve the old conservative
+        # result for these callers; an inventory lets us distinguish it from
+        # an unrelated skipped C file.
+        new_uncertain = True
     if not new_roots:
         if new_uncertain:
             return GypResult('unknown', '설치 명령의 GYP 입력 경로를 정적으로 확인하지 못함')
@@ -338,16 +357,21 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
     old_signals, old_scan_unknown = _signals(old_files, old_roots)
     new_signals, new_scan_unknown = _signals(new_files, new_roots)
     hits = []
+    new_unresolved = False
+    old_sources = {item.source for item in old_signals}
     for signal in sorted(new_signals, key=lambda item: (item.source, item.kind, item.expression, item.referenced_file or '')):
         if signal.referenced_file and signal.referenced_file not in new_files:
             new_scan_unknown = True
             continue
-        newly_reachable = signal.source not in {item.source for item in old_signals}
+        newly_reachable = signal.source not in old_sources
         changed = (signal not in old_signals or newly_reachable
                    or (signal.referenced_file is not None
                        and old_files.get(signal.referenced_file) != new_files.get(signal.referenced_file)))
         if changed:
-            hits.append(signal)
+            if signal.kind == 'unresolved':
+                new_unresolved = True
+            else:
+                hits.append(signal)
     if hits and (old_uncertain or old_scan_unknown):
         return GypResult('unknown', '구판 GYP 경로를 확인하지 못해 새 실행 여부를 비교할 수 없음')
     if hits:
@@ -357,6 +381,6 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
                   if 'condition' in kinds else
                   '새 설치 경로의 GYP 명령 치환이 변경된 스크립트를 호출; 내용 확인 필요')
         return GypResult('hit', reason, tuple(paths))
-    if new_uncertain or new_scan_unknown or old_uncertain or old_scan_unknown:
+    if new_unresolved or new_uncertain or new_scan_unknown or old_uncertain or old_scan_unknown:
         return GypResult('unknown', 'GYP 입력·포함 파일·참조 스크립트 일부를 정적으로 확인하지 못함')
     return GypResult('no_hit', '신규 실행 가능한 GYP 명령·조건식 미확인')

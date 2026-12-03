@@ -131,6 +131,46 @@ def test_unrelated_conditional_install_script_is_not_gyp_unknown():
     assert findings(old, new)["R_new_gyp_command_exec"].status == "no_hit"
 
 
+def test_unchanged_native_gyp_include_expression_is_not_new_unknown():
+    # node-addon-api's include query is common in normal native packages.
+    # Its command is not resolved here, but a version-only update adds no GYP
+    # execution edge. A newly added copy still requires an unknown result.
+    gyp = repr({"targets": [{"include_dirs": [
+        '<!@(node -p "require(\'node-addon-api\').include")'
+    ]}]}).encode()
+    old = package("sample", "1.0.0", "echo ready")
+    old["binding.gyp"] = gyp
+    new = {**old, "package.json": package("sample", "1.0.1", "echo ready")["package.json"]}
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "no_hit"
+
+    introduced = package("sample", "1.0.0", "echo ready")
+    assert findings(introduced, new)["R_new_gyp_command_exec"].status == "unknown"
+
+
+def test_gyp_incomplete_only_matters_when_its_own_inputs_are_missing():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "echo ready")
+    status = lambda old_map, new_map, old_present, new_present: {
+        item.rule_id: item.status for item in scan_pair(
+            old_map, new_map, incomplete=True,
+            old_present_paths=old_present, new_present_paths=new_present)
+    }["R_new_gyp_command_exec"]
+
+    assert status(old, new, {"package.json"}, {"package.json", "large.c"}) == "no_hit"
+    assert status(old, new, {"package.json"}, {"package.json", "binding.gyp"}) == "unknown"
+
+    gyp = b'{"sources":["<!(node stage.js)"]}'
+    new["binding.gyp"] = gyp
+    assert status(old, new, {"package.json"},
+                  {"package.json", "binding.gyp", "stage.js"}) == "unknown"
+
+    # A skipped old GYP must not make an unchanged new GYP look newly added.
+    old_missing = package("sample", "1.0.0", "echo ready")
+    assert status(old_missing, new | {"stage.js": b"console.log('build')"},
+                  {"package.json", "binding.gyp"},
+                  {"package.json", "binding.gyp", "stage.js"}) == "unknown"
+
+
 def test_install_second_stage_requires_changed_artifact_and_process_call():
     old = package("sample", "1.0.0", "echo ready")
     new = package("sample", "1.0.1", "node loader.js")
