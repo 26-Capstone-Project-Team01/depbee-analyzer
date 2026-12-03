@@ -21,6 +21,7 @@ EXECUTABLES = {'node', 'nodejs', 'bun', 'python', 'python3', 'sh', 'bash'}
 SCRIPT_EXTENSIONS = {'.js', '.cjs', '.mjs', '.py', '.sh'}
 PROCESS_METHODS = {'system', 'popen', 'Popen', 'run', 'call', 'check_call', 'check_output'}
 GYP_EXPANSION = re.compile(r'<!@?\s*\(')
+GYP_HINT = re.compile(r'\b(?:node-gyp|gyp|binding\.gyp)\b', re.I)
 
 
 @dataclass(frozen=True)
@@ -99,17 +100,17 @@ def _gyp_roots(files: Mapping[str, bytes], pkg: dict) -> tuple[set[str], bool]:
     def visit(name: str, depth: int, seen: set[str]) -> None:
         nonlocal uncertain
         if name not in scripts or name in seen or depth >= MAX_SCRIPT_DEPTH:
-            uncertain |= depth >= MAX_SCRIPT_DEPTH
+            uncertain |= depth >= MAX_SCRIPT_DEPTH and bool(GYP_HINT.search(scripts.get(name, '')))
             return
         parts = _split_shell(scripts[name])
         if parts is None:
-            uncertain = True
+            uncertain |= bool(GYP_HINT.search(scripts[name]))
             return
         # Shell branches depend on runtime state; do not claim a definite GYP
         # entrypoint merely because a command appears in a branch.
         if any(segment and segment[0] in {'if', 'then', 'else', 'elif', 'case', 'for', 'while', 'until'}
                for segment in parts):
-            uncertain = True
+            uncertain |= bool(GYP_HINT.search(scripts[name]))
             return
         cwd = ''
         for segment in parts:

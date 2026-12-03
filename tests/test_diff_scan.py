@@ -125,6 +125,12 @@ def test_gyp_command_accepts_quoted_script_path_in_valid_gyp():
     assert findings(old, new)["R_new_gyp_command_exec"].status == "hit"
 
 
+def test_unrelated_conditional_install_script_is_not_gyp_unknown():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "if test -f ready; then echo ready; fi")
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "no_hit"
+
+
 def test_install_second_stage_requires_changed_artifact_and_process_call():
     old = package("sample", "1.0.0", "echo ready")
     new = package("sample", "1.0.1", "node loader.js")
