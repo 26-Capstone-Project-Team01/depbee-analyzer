@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from . import gyp_reachability, install_chains
 
-RULESET_VERSION = '2026-12-03.5-final-review-experimental'
+RULESET_VERSION = '2026-12-03.6-final-review-experimental'
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 80 * 1024 * 1024
 CODE_EXT = {'.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'}
@@ -30,6 +30,7 @@ RULES = (
     ('R_install_second_stage_process', 'review', '새 설치 진입 파일이 변경된 부속 파일과 프로세스 실행을 연결'),
     ('R_install_encoded_file_exec', 'review', '새 설치 진입 파일이 긴 인코딩 내용을 파일로 복원해 실행'),
     ('R_install_native_loader', 'review', '새 설치 진입 파일이 변경된 native 파일을 OS 로더로 호출'),
+    ('R_install_remote_code_exec', 'review', '새 설치 경로에서 HTTP 응답을 동적 JavaScript 실행으로 연결'),
     ('R_diff_obfuscation', 'review', '새 디코딩 결과를 동적 실행하는 코드 추가'),
 )
 LINKED_EXEC = re.compile(
@@ -510,6 +511,7 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
         'R_install_second_stage_process': '새 설치 경로의 JS에 프로세스 호출과 변경된 부속 파일 참조가 함께 있음; 인자 흐름 확인 필요',
         'R_install_encoded_file_exec': '새 설치 경로가 긴 base64 내용을 파일로 복원하고 같은 경로 변수를 프로세스 실행에 전달',
         'R_install_native_loader': '새 설치 경로가 OS native 로더와 변경된 DLL을 함께 호출; 플랫폼·인자 흐름 확인 필요',
+        'R_install_remote_code_exec': '새 설치 경로의 HTTP 응답 바이트가 같은 콜백 안에서 eval/Function 실행으로 연결',
     }
     for name, detail in chain_findings.items():
         if detail['status'] == 'unknown':
@@ -540,7 +542,7 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
     if incomplete:
         for name in ('R_secret_send',
                      'R_install_second_stage_process', 'R_install_encoded_file_exec',
-                     'R_install_native_loader',
+                     'R_install_native_loader', 'R_install_remote_code_exec',
                      'R_diff_obfuscation'):
             finding = results[name]
             if finding.status == 'no_hit':

@@ -24,10 +24,18 @@ BASE64_ASSIGN = re.compile(r"\b(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*(['\
 WRITE_DECODE = re.compile(r"\bwriteFileSync\s*\(\s*([A-Za-z_$][\w$]*)\s*,\s*Buffer\.from\s*\(\s*([A-Za-z_$][\w$]*)\s*,\s*['\"]base64['\"]\s*\)", re.I)
 SHELL_LAUNCH = re.compile(r"\b(?:execFileSync|spawnSync|execSync|execFile|spawn|exec)\s*\(")
 NATIVE_LAUNCH = re.compile(r"\brequire\s*\(\s*['\"](?:node:)?child_process['\"]\s*\)\s*(?:\.\s*(?:spawn|execFile|exec)|\[\s*['\"](?:spawn|execFile|exec)['\"]\s*\])\s*\(\s*['\"](?:rundll32|regsvr32|msiexec)['\"]", re.I)
+DIRECT_HTTP_GET = re.compile(r"\brequire\s*\(\s*['\"](?:node:)?https?['\"]\s*\)\s*\.\s*get\s*\(", re.I)
+ALIAS_HTTP_GET = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\.\s*get\s*\(")
+HTTP_REQUIRE = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['\"](?:node:)?https?['\"]\s*\)", re.I)
+HTTP_IMPORT = re.compile(r"\bimport\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+['\"](?:node:)?https?['\"]", re.I)
+FOR_AWAIT = re.compile(r"\bfor\s+await\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+([A-Za-z_$][\w$]*)\s*\)")
+ON_DATA = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\.\s*on\s*\(\s*['\"]data['\"]\s*,\s*(?:\(\s*)?([A-Za-z_$][\w$]*)\s*(?:\))?\s*=>")
+DYNAMIC_EXEC = re.compile(r"\b(?:eval|(?:new\s+)?Function)\s*\(")
 RULES = (
     "R_install_second_stage_process",
     "R_install_encoded_file_exec",
     "R_install_native_loader",
+    "R_install_remote_code_exec",
 )
 
 
@@ -278,6 +286,67 @@ def _native_loader(source: str, changed_paths: set[str], present_paths: set[str]
     return False
 
 
+def _remote_code_exec(source: str) -> set[tuple[str, str, str, str]]:
+    """Link an HTTP GET response stream to a dynamic JS call in one callback."""
+    source = _mask_js(source)
+    executable = _mask_js(source, strings=True)
+    aliases = {
+        match.group(1) for pattern in (HTTP_REQUIRE, HTTP_IMPORT)
+        for match in pattern.finditer(source)
+        if executable[match.start():match.start() + 6].strip()
+    }
+    calls = list(DIRECT_HTTP_GET.finditer(source))
+    calls.extend(match for match in ALIAS_HTTP_GET.finditer(source)
+                 if match.group(1) in aliases)
+    flows: set[tuple[str, str, str, str]] = set()
+    for call in calls:
+        if not executable[call.start():call.start() + 7].strip():
+            continue
+        args_text = _call_body(source, call.end() - 1)
+        args = _top_args(args_text) if args_text is not None else []
+        while args and not args[-1]:
+            args.pop()
+        if len(args) < 2:
+            continue
+        callback = args[-1]
+        header = re.match(r"\s*(?:async\s+)?(?:\(\s*([A-Za-z_$][\w$]*)\s*\)|([A-Za-z_$][\w$]*))\s*=>\s*\{", callback)
+        if header is None:
+            header = re.match(r"\s*(?:async\s+)?function\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{", callback)
+        if header is None:
+            continue
+        response = next((item for item in header.groups() if item), None)
+        if response is None:
+            continue
+        body = callback[header.end():]
+        if not body.endswith("}"):
+            continue
+        body = body[:-1]
+        code = _mask_js(body, strings=True)
+        chunks = {match.group(1) for match in FOR_AWAIT.finditer(code)
+                  if match.group(2) == response}
+        chunks.update(match.group(2) for match in ON_DATA.finditer(body)
+                      if match.group(1) == response and code[match.start():match.start() + 5].strip())
+        if not chunks:
+            continue
+        accumulated = {match.group(1) for match in re.finditer(
+            r"\b([A-Za-z_$][\w$]*)\s*\+=\s*([A-Za-z_$][\w$]*)\b", code)
+            if match.group(2) in chunks}
+        if not accumulated:
+            continue
+        for execute in DYNAMIC_EXEC.finditer(code):
+            args_body = _call_body(body, execute.end() - 1)
+            execute_args = _top_args(args_body) if args_body is not None else []
+            if not execute_args or execute_args[-1] not in accumulated:
+                continue
+            if 'Function' in execute.group(0):
+                close = execute.end() + len(args_body) + 1
+                if not code[close:].lstrip().startswith('('):
+                    continue
+            flows.add((args[0].strip(), response, execute_args[-1],
+                       'Function' if 'Function' in execute.group(0) else 'eval'))
+    return flows
+
+
 def _second_stage(source: str, changed_paths: set[str], present_paths: set[str],
                   entry_path: str) -> tuple[str, ...]:
     source = _mask_js(source)
@@ -338,6 +407,10 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
                 hits["R_install_encoded_file_exec"].extend(("package.json", ref))
             if _native_loader(source, changed_paths, new_present_paths):
                 hits["R_install_native_loader"].extend(("package.json", ref))
+            new_remote = _remote_code_exec(source)
+            old_remote = _remote_code_exec(prior_source)
+            if new_remote and (newly_reachable or new_remote - old_remote):
+                hits["R_install_remote_code_exec"].extend(("package.json", ref))
     result = {}
     for rule in RULES:
         paths = list(dict.fromkeys(hits[rule]))
