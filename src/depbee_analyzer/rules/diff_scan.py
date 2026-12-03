@@ -18,9 +18,9 @@ from dataclasses import asdict, dataclass
 from typing import Mapping
 from urllib.parse import urlsplit
 
-from . import install_chains, install_opaque_child
+from . import gyp_reachability, install_chains, install_opaque_child
 
-RULESET_VERSION = '2026-12-03.3-diff-first-100-experimental'
+RULESET_VERSION = '2026-12-03.4-gyp-reachability-experimental'
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 80 * 1024 * 1024
 CODE_EXT = {'.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'}
@@ -28,7 +28,7 @@ RULES = (
     ('R_download_exec', 'review', '설치 명령이 명시적으로 받은 파일을 그대로 실행'),
     ('R_secret_send', 'review', '설치 경로가 자격정보를 읽어 외부로 전송'),
     ('R_install_root_wipe', 'high_evidence', '설치 훅에 루트 삭제 명령 추가'),
-    ('R_new_gyp_command_exec', 'review', '변경된 패키지의 node-gyp 입력이 JS 파일을 설치 시 실행'),
+    ('R_new_gyp_command_exec', 'review', '새로 도달하는 GYP 입력이 명령 치환 또는 Python 조건식으로 프로세스를 호출'),
     ('R_install_second_stage_process', 'review', '새 설치 진입 파일이 변경된 부속 파일과 프로세스 실행을 연결'),
     ('R_install_encoded_file_exec', 'review', '새 설치 진입 파일이 긴 인코딩 내용을 파일로 복원해 실행'),
     ('R_install_native_loader', 'review', '새 설치 진입 파일이 변경된 native 파일을 OS 로더로 호출'),
@@ -52,9 +52,6 @@ NETWORK_CALL = re.compile(r'(?:\bfetch|\baxios\.(?:get|post|request)|\bhttps?\.r
                           r'\bhttps?\.get|\bnew\s+WebSocket)\s*\(\s*$', re.I)
 SOURCE_URL = re.compile(r'\bsourceUrl\s*[:=]\s*$', re.I)
 REMOTE_URL = re.compile(r'https?://(?!localhost(?=[:/]|$)|127\.0\.0\.1(?=[:/]|$)|\[::1\](?=[:/]|$))[^\s"\']+', re.I)
-GYP_NODE_COMMAND = re.compile(
-    r'<!(?:@)?\s*\(?\s*(?:node|nodejs)\s+(?:\./)?([A-Za-z0-9_./-]+\.(?:js|cjs|mjs))\b', re.I,
-)
 
 
 @dataclass(frozen=True)
@@ -87,46 +84,6 @@ def _package(files: Mapping[str, bytes]) -> dict | None:
 def _install_scripts(pkg: dict) -> dict[str, str]:
     scripts = pkg.get('scripts', {})
     return {k: v for k, v in scripts.items() if k in ('preinstall', 'install', 'postinstall') and isinstance(v, str)} if isinstance(scripts, dict) else {}
-
-
-def _new_gyp_command_exec(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
-                          old_pkg: dict, new_pkg: dict) -> tuple[str, ...] | None:
-    """Return newly executed JS paths, or None when an entrypoint is unreadable.
-
-    A root binding.gyp gets npm's default node-gyp install step only when
-    preinstall/install do not replace it and gypfile is not false. An explicit
-    node-gyp rebuild command also makes it reachable. We never run GYP.
-    """
-    new_gyp = new_files.get('binding.gyp')
-    if new_gyp is None:
-        return ()
-    scripts = _install_scripts(new_pkg)
-    explicit = any(re.search(r'\bnode-gyp\s+rebuild\b', script)
-                   for script in scripts.values())
-    implicit = ('install' not in scripts and 'preinstall' not in scripts
-                and new_pkg.get('gypfile') is not False)
-    if not (implicit or explicit):
-        return ()
-    prior_scripts = _install_scripts(old_pkg)
-    prior_reachable = (
-        any(re.search(r'\bnode-gyp\s+rebuild\b', script)
-            for script in prior_scripts.values())
-        or ('install' not in prior_scripts and 'preinstall' not in prior_scripts
-            and old_pkg.get('gypfile') is not False and 'binding.gyp' in old_files)
-    )
-    old_commands = {match.group(0) for match in GYP_NODE_COMMAND.finditer(_text(old_files.get('binding.gyp')))}
-    changed = []
-    for match in GYP_NODE_COMMAND.finditer(_text(new_gyp)):
-        path = pathlib.PurePosixPath(match.group(1))
-        if path.is_absolute() or '..' in path.parts:
-            continue
-        ref = path.as_posix()
-        data = new_files.get(ref)
-        if data is None:
-            return None
-        if not prior_reachable or match.group(0) not in old_commands or old_files.get(ref) != data:
-            changed.append(ref)
-    return tuple(sorted(set(changed)))
 
 
 def _tokens(command: str) -> list[str]:
@@ -612,18 +569,16 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
         '설치 훅에 루트 디렉터리 재귀·강제 삭제 명령 추가' if wipe_hit else '신규 루트 삭제 명령 미확인',
         ('package.json',), (_line(_text(new_files['package.json']), r'--no-preserve-root'),))
 
-    gyp_paths = _new_gyp_command_exec(old_files, new_files, old_pkg, new_pkg)
-    if gyp_paths is None:
+    gyp_result = gyp_reachability.scan_pair(old_files, new_files, old_pkg, new_pkg)
+    if gyp_result.status == 'unknown':
         results['R_new_gyp_command_exec'] = Finding(
             'R_new_gyp_command_exec', 'unknown', 'review',
-            'binding.gyp가 호출하는 JS 파일을 읽지 못해 판정 불가')
+            gyp_result.reason)
     else:
-        put('R_new_gyp_command_exec', bool(gyp_paths),
-            '새로 도달 가능한 node-gyp 명령 치환이 JS 파일을 설치 시 호출; JS의 악성 행위는 별도 확인 필요'
-            if gyp_paths else '새로 실행되는 node-gyp JS 명령 치환 미확인',
-            ('binding.gyp', *gyp_paths),
-            tuple(_line(_text(new_files.get(path)), r'<!(?:@)?\s*\(?\s*(?:node|nodejs)')
-                  if path == 'binding.gyp' else 1 for path in ('binding.gyp', *gyp_paths)))
+        put('R_new_gyp_command_exec', gyp_result.status == 'hit',
+            gyp_result.reason, gyp_result.paths,
+            tuple(_line(_text(new_files.get(path)), r'conditions|<!') or 1
+                  for path in gyp_result.paths))
 
     chain_findings = install_chains.scan_pair(
         old_files, new_files, changed_paths=changed_paths,

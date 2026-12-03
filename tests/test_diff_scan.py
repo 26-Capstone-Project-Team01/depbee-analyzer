@@ -59,6 +59,72 @@ def test_gyp_command_rule_catches_changed_reachable_js_with_old_gyp():
     assert findings(old, new)["R_new_gyp_command_exec"].status == "hit"
 
 
+def test_gyp_python_condition_side_effect_is_distinct_from_harmless_reflection():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "echo ready")
+    new["binding.gyp"] = (
+        b'{"conditions":[["os.system(\'node stage.js\') == 0",{}]],'
+        b'"targets":[{"target_name":"dummy","type":"none"}]}'
+    )
+    new["stage.js"] = b"console.log('build')"
+    result = findings(old, new)["R_new_gyp_command_exec"]
+    assert result.status == "hit"
+    assert set(result.paths) == {"binding.gyp", "stage.js"}
+
+    new["binding.gyp"] = (
+        b'{"conditions":[["().__class__.__base__.__subclasses__() != []",{}]],'
+        b'"targets":[{"target_name":"dummy","type":"none"}]}'
+    )
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "no_hit"
+
+
+def test_gyp_subdirectory_include_uses_build_cwd_and_ignores_root_decoy():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "echo ready")
+    manifest = json.loads(new["package.json"])
+    manifest["scripts"]["install"] = "node-gyp -C addon rebuild"
+    new["package.json"] = json.dumps(manifest).encode()
+    new["binding.gyp"] = b'{"sources":["<!(node root.js)"]}'
+    new["root.js"] = b"console.log('unused')"
+    new["addon/binding.gyp"] = b'{"includes":["../shared.gypi"]}'
+    new["shared.gypi"] = b'{"sources":["<!(node stage.js)"]}'
+    new["addon/stage.js"] = b"console.log('from addon')"
+    result = findings(old, new)["R_new_gyp_command_exec"]
+    assert result.status == "hit"
+    assert set(result.paths) == {"shared.gypi", "addon/stage.js"}
+
+
+def test_gyp_comment_and_echo_decoys_are_negative_but_inline_code_is_unknown():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "echo ready")
+    new["binding.gyp"] = b'# <!(node stage.js)\n{"targets":[{"sources":["addon.cc"]}]}'
+    new["stage.js"] = b"console.log('unused')"
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "no_hit"
+
+    new["binding.gyp"] = b'{"sources":["<!(node stage.js)"]}'
+    manifest = json.loads(new["package.json"])
+    manifest["scripts"]["install"] = "echo 'node-gyp rebuild'"
+    new["package.json"] = json.dumps(manifest).encode()
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "no_hit"
+
+    del manifest["scripts"]["install"]
+    new["package.json"] = json.dumps(manifest).encode()
+    new["binding.gyp"] = b'{"sources":["<!(node -e \'console.log(1)\')"]}'
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "unknown"
+
+    manifest["scripts"]["install"] = "node-gyp $command"
+    new["package.json"] = json.dumps(manifest).encode()
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "unknown"
+
+
+def test_gyp_command_accepts_quoted_script_path_in_valid_gyp():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "echo ready")
+    new["binding.gyp"] = b'{"sources":["<!(node \'index.js\')"]}'
+    new["index.js"] = b"console.log('build')"
+    assert findings(old, new)["R_new_gyp_command_exec"].status == "hit"
+
+
 def test_install_second_stage_requires_changed_artifact_and_process_call():
     old = package("sample", "1.0.0", "echo ready")
     new = package("sample", "1.0.1", "node loader.js")
