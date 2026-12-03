@@ -59,7 +59,7 @@ def test_gyp_command_rule_catches_changed_reachable_js_with_old_gyp():
     assert findings(old, new)["R_new_gyp_command_exec"].status == "hit"
 
 
-def test_install_payload_process_requires_changed_entry_process_and_payload():
+def test_install_second_stage_requires_changed_artifact_and_process_call():
     old = package("sample", "1.0.0", "echo ready")
     new = package("sample", "1.0.1", "node loader.js")
     new["loader.js"] = (
@@ -67,14 +67,129 @@ def test_install_payload_process_requires_changed_entry_process_and_payload():
         b"execFileSync('bun',['payload.js']);"
     )
     new["payload.js"] = b"console.log('payload')"
-    assert findings(old, new)["R_install_payload_process"].status == "hit"
-    assert findings(new, new)["R_install_payload_process"].status == "no_hit"
+    assert findings(old, new)["R_install_second_stage_process"].status == "hit"
+    assert findings(new, new)["R_install_second_stage_process"].status == "no_hit"
     no_process = {**new, "loader.js": b"console.log('payload.js')"}
-    assert findings(old, no_process)["R_install_payload_process"].status == "no_hit"
+    assert findings(old, no_process)["R_install_second_stage_process"].status == "no_hit"
     preexisting_payload = {**old, "payload.js": new["payload.js"]}
-    assert findings(preexisting_payload, new)["R_install_payload_process"].status == "hit"
+    assert findings(preexisting_payload, new)["R_install_second_stage_process"].status == "no_hit"
     missing_entry = {key: value for key, value in new.items() if key != "loader.js"}
-    assert findings(old, missing_entry)["R_install_payload_process"].status == "unknown"
+    assert findings(old, missing_entry)["R_install_second_stage_process"].status == "unknown"
+
+
+def test_install_second_stage_can_use_verified_oversized_artifact_metadata():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "node loader.js")
+    new["loader.js"] = (
+        b"const {execFileSync}=require('child_process'); "
+        b"execFileSync('bun',['large_payload.js']);"
+    )
+    result = {f.rule_id: f for f in scan_pair(
+        old, new, incomplete=True,
+        changed_paths={"package.json", "loader.js", "large_payload.js"},
+        new_present_paths={"package.json", "loader.js", "large_payload.js"})}
+    assert result["R_install_second_stage_process"].status == "hit"
+
+
+def test_install_second_stage_detects_changed_payload_with_unchanged_hook_and_loader():
+    old = package("sample", "1.0.0", "node loader.js")
+    old["loader.js"] = (
+        b"const {execFileSync}=require('child_process'); "
+        b"execFileSync('bun',['payload.js']);"
+    )
+    old["payload.js"] = b"console.log('before')"
+    new = {**old, "payload.js": b"console.log('after')"}
+    assert findings(old, new)["R_install_second_stage_process"].status == "hit"
+
+
+def test_install_second_stage_rejects_unrelated_literal():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "node loader.js")
+    new["loader.js"] = (
+        b"const {spawn}=require('child_process'); "
+        b"const note='stage.js'; spawn('echo',['okay']);"
+    )
+    new["stage.js"] = b"console.log('new artifact')"
+    assert findings(old, new)["R_install_second_stage_process"].status == "no_hit"
+
+
+def test_install_second_stage_requires_hook_to_execute_node():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", 'echo "node loader.js"')
+    new["loader.js"] = (
+        b"const {spawn}=require('child_process'); "
+        b"spawn('node',['stage.js']);"
+    )
+    new["stage.js"] = b"console.log('new artifact')"
+    assert findings(old, new)["R_install_second_stage_process"].status == "no_hit"
+    actual = package("sample", "1.0.1", "echo before && node loader.js || true")
+    actual.update({k: v for k, v in new.items() if k != "package.json"})
+    assert findings(old, actual)["R_install_second_stage_process"].status == "hit"
+
+
+def test_install_second_stage_traces_bounded_local_alias():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "node loader.js")
+    new["loader.js"] = (
+        b"const {execFileSync}=require('child_process'); "
+        b"const ENTRY='stage.js'; const entryPath=path.join(__dirname,ENTRY); "
+        b"execFileSync('bun',[entryPath]);"
+    )
+    new["stage.js"] = b"console.log('new artifact')"
+    assert findings(old, new)["R_install_second_stage_process"].status == "hit"
+
+
+def test_install_encoded_file_exec_requires_decoded_write_and_same_path_launch():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "node install.js")
+    new["install.js"] = (
+        b"const {execSync}=require('child_process'); const fs=require('fs'); "
+        + b"const payload='" + b"A" * 512 + b"'; "
+        + b"const out='p.cjs'; fs.writeFileSync(out,Buffer.from(payload,'base64')); "
+        + b"execSync(out);"
+    )
+    assert findings(old, new)["R_install_encoded_file_exec"].status == "hit"
+    unrelated = {**new, "install.js": new["install.js"].replace(b"execSync(out)", b"execSync('echo okay')")}
+    assert findings(old, unrelated)["R_install_encoded_file_exec"].status == "no_hit"
+    unchanged_behavior = {**new, "install.js": new["install.js"] + b" // unrelated change"}
+    assert findings(new, unchanged_behavior)["R_install_encoded_file_exec"].status == "no_hit"
+    changed_encoded = {**new, "install.js": new["install.js"].replace(b"A" * 512, b"B" * 512)}
+    assert findings(new, changed_encoded)["R_install_encoded_file_exec"].status == "hit"
+
+    option_only = {**new, "install.js": new["install.js"].replace(
+        b"execSync(out)", b"execSync('echo safe',{env:{out}})")}
+    assert findings(old, option_only)["R_install_encoded_file_exec"].status == "no_hit"
+
+
+def test_install_native_loader_requires_new_dll_and_real_loader_call():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "node install.js")
+    new["install.js"] = (
+        b"require('chi'+'ld_pro'+'cess')['sp'+'awn']('rundll32',"
+        b"[path.join(__dirname,'./addon'+'.dll')]);"
+    )
+    new["addon.dll"] = b"native bytes"
+    assert findings(old, new)["R_install_native_loader"].status == "hit"
+    without_dll = {key: value for key, value in new.items() if key != "addon.dll"}
+    assert findings(old, without_dll)["R_install_native_loader"].status == "no_hit"
+    removed_dll = {**old, "addon.dll": new["addon.dll"]}
+    assert findings(removed_dll, without_dll)["R_install_native_loader"].status == "no_hit"
+    changed_dll = {**new, "addon.dll": b"different native bytes"}
+    assert findings(new, changed_dll)["R_install_native_loader"].status == "hit"
+    unrelated_dll = {**new, "install.js": (
+        b"require('child_process').spawn('rundll32',['safe.dll']); "
+        b"const note='addon.dll';")}
+    assert findings(old, unrelated_dll)["R_install_native_loader"].status == "no_hit"
+
+
+def test_install_second_stage_does_not_use_entry_file_as_its_own_payload():
+    old = package("sample", "1.0.0", "echo ready")
+    new = package("sample", "1.0.1", "node loader.js")
+    new["loader.js"] = (
+        b"const {spawn}=require('child_process'); "
+        b"console.log('loader.js'); spawn('echo',['okay']);"
+    )
+    assert findings(old, new)["R_install_second_stage_process"].status == "no_hit"
 
 
 def test_opaque_install_child_requires_new_install_reachability_and_call_options():

@@ -18,9 +18,9 @@ from dataclasses import asdict, dataclass
 from typing import Mapping
 from urllib.parse import urlsplit
 
-from . import install_opaque_child
+from . import install_chains, install_opaque_child
 
-RULESET_VERSION = '2026-12-03.2-diff-first-100-experimental'
+RULESET_VERSION = '2026-12-03.3-diff-first-100-experimental'
 MAX_FILE = 8 * 1024 * 1024
 MAX_TOTAL = 80 * 1024 * 1024
 CODE_EXT = {'.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'}
@@ -29,7 +29,9 @@ RULES = (
     ('R_secret_send', 'review', '설치 경로가 자격정보를 읽어 외부로 전송'),
     ('R_install_root_wipe', 'high_evidence', '설치 훅에 루트 삭제 명령 추가'),
     ('R_new_gyp_command_exec', 'review', '변경된 패키지의 node-gyp 입력이 JS 파일을 설치 시 실행'),
-    ('R_install_payload_process', 'review', '새로 도달 가능한 설치 진입 파일이 부속 파일과 프로세스 실행을 연결'),
+    ('R_install_second_stage_process', 'review', '새 설치 진입 파일이 변경된 부속 파일과 프로세스 실행을 연결'),
+    ('R_install_encoded_file_exec', 'review', '새 설치 진입 파일이 긴 인코딩 내용을 파일로 복원해 실행'),
+    ('R_install_native_loader', 'review', '새 설치 진입 파일이 변경된 native 파일을 OS 로더로 호출'),
     ('R_diff_obfuscation', 'review', '새 디코딩 결과를 동적 실행하는 코드 추가'),
     ('R_concealed_destination', 'review', '새로 숨긴 외부 URL이 네트워크·sourceUrl 입력에 연결'),
     ('R_install_opaque_child', 'review', '새 설치 훅에서 난독화된 분리 실행 형태 호출 확인'),
@@ -53,15 +55,6 @@ REMOTE_URL = re.compile(r'https?://(?!localhost(?=[:/]|$)|127\.0\.0\.1(?=[:/]|$)
 GYP_NODE_COMMAND = re.compile(
     r'<!(?:@)?\s*\(?\s*(?:node|nodejs)\s+(?:\./)?([A-Za-z0-9_./-]+\.(?:js|cjs|mjs))\b', re.I,
 )
-INSTALL_JS_REF = re.compile(
-    r'\b(?:node|bun)\s+(?:run\s+)?(?:\./)?([A-Za-z0-9_./-]+\.(?:js|cjs|mjs))\b', re.I,
-)
-PROCESS_MODULE = re.compile(
-    r'\b(?:require\s*\(\s*[\'\"](?:node:)?child_process[\'\"]\s*\)|'
-    r'from\s*[\'\"](?:node:)?child_process[\'\"])', re.I,
-)
-PROCESS_LAUNCH = re.compile(r'\b(?:execFileSync|spawnSync|execSync|execFile|spawn|exec)\s*\(')
-PAYLOAD_EXT = CODE_EXT | {'.node', '.dll', '.exe', '.so', '.dylib', '.wasm'}
 
 
 @dataclass(frozen=True)
@@ -134,42 +127,6 @@ def _new_gyp_command_exec(old_files: Mapping[str, bytes], new_files: Mapping[str
         if not prior_reachable or match.group(0) not in old_commands or old_files.get(ref) != data:
             changed.append(ref)
     return tuple(sorted(set(changed)))
-
-
-def _install_payload_process(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
-                             old_pkg: dict, new_pkg: dict) -> tuple[str, ...] | None:
-    """Conservative install-entry candidate; no cross-file dataflow claim."""
-    old_scripts, new_scripts = _install_scripts(old_pkg), _install_scripts(new_pkg)
-    hits = []
-    for hook, command in new_scripts.items():
-        refs = [match.group(1) for match in INSTALL_JS_REF.finditer(command)]
-        for ref in refs:
-            entry = pathlib.PurePosixPath(ref)
-            if entry.is_absolute() or '..' in entry.parts:
-                continue
-            ref = entry.as_posix()
-            data = new_files.get(ref)
-            if data is None:
-                return None
-            if command == old_scripts.get(hook) and data == old_files.get(ref):
-                continue
-            code = _text(data)
-            if not PROCESS_MODULE.search(code) or not PROCESS_LAUNCH.search(code):
-                continue
-            if not PROCESS_MODULE.search(_mask_js(code)) or not PROCESS_LAUNCH.search(_mask_js(code, strings=True)):
-                continue
-            payloads = [path for path in new_files
-                        if path != ref and pathlib.PurePosixPath(path).suffix.lower() in PAYLOAD_EXT]
-            for path in payloads:
-                literal = pathlib.PurePosixPath(path).name
-                literal_ref = re.compile(rf'[\'\"](?:\./)?{re.escape(literal)}[\'\"]')
-                prior_code = _text(old_files.get(ref))
-                prior_has_link = (PROCESS_MODULE.search(prior_code) and PROCESS_LAUNCH.search(prior_code)
-                                  and literal_ref.search(prior_code))
-                if literal_ref.search(code) and (command != old_scripts.get(hook) or not prior_has_link):
-                    hits.extend(('package.json', ref, path))
-                    break
-    return tuple(dict.fromkeys(hits))
 
 
 def _tokens(command: str) -> list[str]:
@@ -616,7 +573,9 @@ def _concealed_destinations(files: Mapping[str, bytes]) -> dict[str, list[tuple[
 
 
 def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
-              *, incomplete: bool = False) -> list[Finding]:
+              *, incomplete: bool = False,
+              changed_paths: set[str] | None = None,
+              new_present_paths: set[str] | None = None) -> list[Finding]:
     """Evaluate one pair; package roots are relative-path→bytes maps.
 
     `unknown` is returned when required input is missing or was size-limited.
@@ -666,16 +625,22 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
             tuple(_line(_text(new_files.get(path)), r'<!(?:@)?\s*\(?\s*(?:node|nodejs)')
                   if path == 'binding.gyp' else 1 for path in ('binding.gyp', *gyp_paths)))
 
-    process_paths = _install_payload_process(old_files, new_files, old_pkg, new_pkg)
-    if process_paths is None:
-        results['R_install_payload_process'] = Finding(
-            'R_install_payload_process', 'unknown', 'review',
-            '설치 진입 파일이 없어 부속 파일 실행 여부 판정 불가')
-    else:
-        put('R_install_payload_process', bool(process_paths),
-            '새 설치 경로의 JS에 child_process 호출과 부속 파일 참조가 함께 있음; 실제 인자 흐름 확인 필요'
-            if process_paths else '새 설치 경로의 부속 파일 실행 연결 미확인',
-            process_paths, tuple(1 for _ in process_paths))
+    chain_findings = install_chains.scan_pair(
+        old_files, new_files, changed_paths=changed_paths,
+        new_present_paths=new_present_paths)
+    chain_reasons = {
+        'R_install_second_stage_process': '새 설치 경로의 JS에 프로세스 호출과 변경된 부속 파일 참조가 함께 있음; 인자 흐름 확인 필요',
+        'R_install_encoded_file_exec': '새 설치 경로가 긴 base64 내용을 파일로 복원하고 같은 경로 변수를 프로세스 실행에 전달',
+        'R_install_native_loader': '새 설치 경로가 OS native 로더와 변경된 DLL을 함께 호출; 플랫폼·인자 흐름 확인 필요',
+    }
+    for name, detail in chain_findings.items():
+        if detail['status'] == 'unknown':
+            results[name] = Finding(name, 'unknown', 'review', detail['reason'])
+        else:
+            paths = tuple(detail['paths'])
+            put(name, detail['status'] == 'hit',
+                chain_reasons[name] if detail['status'] == 'hit' else '새 설치 경로의 해당 연결 미확인',
+                paths, tuple(1 for _ in paths))
 
     # Only changed code can introduce a behavior. Keep this selection shared by
     # the source-based rules so unchanged bundles are not parsed repeatedly.
@@ -717,7 +682,9 @@ def scan_pair(old_files: Mapping[str, bytes], new_files: Mapping[str, bytes],
             opaque.paths, tuple(_line(_text(new_files.get(path)), r'\b(?:spawn|exec)\s*\(')
                                 for path in opaque.paths))
     if incomplete:
-        for name in ('R_secret_send', 'R_new_gyp_command_exec', 'R_install_payload_process',
+        for name in ('R_secret_send', 'R_new_gyp_command_exec',
+                     'R_install_second_stage_process', 'R_install_encoded_file_exec',
+                     'R_install_native_loader',
                      'R_diff_obfuscation', 'R_concealed_destination',
                      'R_install_opaque_child'):
             finding = results[name]
